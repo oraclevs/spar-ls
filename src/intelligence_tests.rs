@@ -2472,6 +2472,38 @@ var count: int = names |> onlyInts();
 }
 
 #[test]
+fn structured_pipe_errors_from_imported_files_keep_their_origin_prefix() {
+    let source = r#"
+function onlyInts(values: List<int>) -> int { return 1; };
+var names: List<str> = [];
+var count: int = names |> onlyInts();
+"#;
+    let mut state = SparLanguageServer::analyze(source, std::path::Path::new("/workspace"));
+    let id = spar::source_map::register("/tmp/ls-pipe2.spar", "var x: int = 1;\n");
+    // The same error, but as if it came from an imported file: its offsets
+    // mean nothing in the open document, so the document must not be used to
+    // rewrite its message.
+    let mut found = false;
+    for error in &mut state.errors {
+        if error.base().to_string().contains("structured pipe") {
+            error.span_mut().file = id;
+            found = true;
+        }
+    }
+    assert!(found, "{:?}", state.errors);
+    let diagnostic = state
+        .diagnostics()
+        .into_iter()
+        .find(|diagnostic| diagnostic.message.contains("structured pipe"))
+        .expect("diagnostic");
+    assert!(
+        diagnostic.message.contains("/tmp/ls-pipe2.spar:"),
+        "{}",
+        diagnostic.message
+    );
+}
+
+#[test]
 fn task27_structured_pipe_operator_and_stage_receive_semantic_tokens() {
     let source = r#"
 function countInts(values: List<int>) -> int { return 1; };

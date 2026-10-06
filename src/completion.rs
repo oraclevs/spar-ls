@@ -557,6 +557,10 @@ fn structured_pipe_contextual_diagnostic(
     state: &DocumentState,
     error: &SparError,
 ) -> Option<String> {
+    // An imported file's offsets mean nothing in the open document.
+    if diagnostics::error_span(error).file != 0 {
+        return None;
+    }
     let raw = diagnostics::error_message(error);
     let stage = raw
         .strip_prefix("structured pipe stage '")?
