@@ -2,29 +2,31 @@ use spar::{Span, SparError};
 use tower_lsp::lsp_types::{Diagnostic, DiagnosticSeverity, NumberOrString, Position, Range};
 
 pub fn error_span(error: &SparError) -> &Span {
-    match error {
+    match error.base() {
         SparError::LexError { span, .. }
         | SparError::ParseError { span, .. }
         | SparError::ResolveError { span, .. }
         | SparError::TypeError { span, .. }
         | SparError::EvalError { span, .. }
         | SparError::SchemaError { span, .. } => span,
+        SparError::Traced(_) => unreachable!("base() unwraps traced errors"),
     }
 }
 
 pub fn error_message(error: &SparError) -> &str {
-    match error {
+    match error.base() {
         SparError::LexError { message, .. }
         | SparError::ParseError { message, .. }
         | SparError::ResolveError { message, .. }
         | SparError::TypeError { message, .. }
         | SparError::EvalError { message, .. }
         | SparError::SchemaError { message, .. } => message,
+        SparError::Traced(_) => unreachable!("base() unwraps traced errors"),
     }
 }
 
 pub fn error_hint(error: &SparError) -> Option<&str> {
-    match error {
+    match error.base() {
         SparError::ResolveError { hint, .. } | SparError::TypeError { hint, .. } => hint.as_deref(),
         _ => None,
     }
@@ -32,10 +34,24 @@ pub fn error_hint(error: &SparError) -> Option<&str> {
 
 pub fn spar_error_to_diagnostic(error: &SparError) -> Diagnostic {
     let span = error_span(error);
-    let message = spar::naming::demangle(&match error_hint(error) {
+    let mut text = match error_hint(error) {
         Some(hint) => format!("{}\nHint: {}", error_message(error), hint),
         None => error_message(error).to_string(),
-    });
+    };
+    // A span from another file has no meaning in this document: anchor it at
+    // the top and say where it really is.
+    let anchored;
+    let span = if span.file != 0 {
+        let origin = spar::source_map::lookup(span.file)
+            .map(|file| format!("{}:{}:{}", file.path, span.line, span.col))
+            .unwrap_or_else(|| format!("{}:{}", span.line, span.col));
+        text = format!("{origin}: {text}");
+        anchored = Span::new(0, 0, 1, 1);
+        &anchored
+    } else {
+        span
+    };
+    let message = spar::naming::demangle(&text);
     let start = Position {
         line: span.line.saturating_sub(1),
         character: span.col.saturating_sub(1),
@@ -49,7 +65,7 @@ pub fn spar_error_to_diagnostic(error: &SparError) -> Diagnostic {
         .then(|| NumberOrString::String("structured-pipe".to_string()));
     Diagnostic {
         range: Range { start, end },
-        severity: Some(if matches!(error, SparError::EvalError { .. }) {
+        severity: Some(if matches!(error.base(), SparError::EvalError { .. }) {
             DiagnosticSeverity::WARNING
         } else {
             DiagnosticSeverity::ERROR
@@ -58,5 +74,38 @@ pub fn spar_error_to_diagnostic(error: &SparError) -> Diagnostic {
         message,
         source: Some("spar".into()),
         ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn errors_from_imported_files_anchor_at_the_document_start_with_their_origin() {
+        let id = spar::source_map::register("/tmp/ls-lib.spar", "fn a() -> int { return 1; };\n");
+        let error = SparError::EvalError {
+            message: "division by zero".into(),
+            span: Span::new(10, 14, 3, 11).with_file(id),
+        };
+        let diagnostic = spar_error_to_diagnostic(&error);
+        assert_eq!(diagnostic.range.start.line, 0);
+        assert_eq!(diagnostic.range.start.character, 0);
+        assert!(
+            diagnostic.message.contains("/tmp/ls-lib.spar:3:11"),
+            "{}",
+            diagnostic.message
+        );
+    }
+
+    #[test]
+    fn errors_in_the_open_document_keep_their_position() {
+        let error = SparError::EvalError {
+            message: "m".into(),
+            span: Span::new(10, 14, 3, 11),
+        };
+        let diagnostic = spar_error_to_diagnostic(&error);
+        assert_eq!(diagnostic.range.start.line, 2);
+        assert_eq!(diagnostic.range.start.character, 10);
     }
 }

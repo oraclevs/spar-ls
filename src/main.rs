@@ -2009,12 +2009,7 @@ mod tests {
     }
 
     fn span(line: u32, col: u32, start: usize, end: usize) -> Span {
-        Span {
-            line,
-            col,
-            start,
-            end,
-        }
+        Span::new(start, end, line, col)
     }
 
     #[test]
