@@ -3106,6 +3106,24 @@ mod tests {
     }
 
     #[test]
+    fn keyword_completion_omits_command_and_shell() {
+        let labels: Vec<String> = keyword_items().into_iter().map(|item| item.label).collect();
+        for word in ["command", "shell", "__shell"] {
+            assert!(!labels.iter().any(|label| label == word), "{word} offered");
+        }
+    }
+
+    #[test]
+    fn tilde_marker_is_a_keyword_and_command_words_are_not() {
+        let src = "function f() -> int { ~ echo hi; return 0; };\n";
+        let tokens = decode_semantic_tokens(src);
+        assert_eq!(find_tok(&tokens, "~", src).unwrap().token_type, TT_KEYWORD);
+        if let Some(echo) = find_tok(&tokens, "echo", src) {
+            assert_ne!(echo.token_type, TT_KEYWORD);
+        }
+    }
+
+    #[test]
     fn command_identifier_is_not_a_keyword() {
         let src = "struct Tool { command: str = \"x\"; };\nfunction command(name: str) -> str { return name; };\nvar out: str = command(name: \"x\");\n";
         let tokens = decode_semantic_tokens(src);
