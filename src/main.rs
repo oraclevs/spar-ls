@@ -3118,9 +3118,8 @@ mod tests {
         let src = "function f() -> int { ~ echo hi; return 0; };\n";
         let tokens = decode_semantic_tokens(src);
         assert_eq!(find_tok(&tokens, "~", src).unwrap().token_type, TT_KEYWORD);
-        if let Some(echo) = find_tok(&tokens, "echo", src) {
-            assert_ne!(echo.token_type, TT_KEYWORD);
-        }
+        let echo = find_tok(&tokens, "echo", src).expect("echo token");
+        assert_ne!(echo.token_type, TT_KEYWORD);
     }
 
     #[test]
