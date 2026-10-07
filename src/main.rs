@@ -3106,6 +3106,19 @@ mod tests {
     }
 
     #[test]
+    fn command_identifier_is_not_a_keyword() {
+        let src = "struct Tool { command: str = \"x\"; };\nfunction command(name: str) -> str { return name; };\nvar out: str = command(name: \"x\");\n";
+        let tokens = decode_semantic_tokens(src);
+        for token in tokens.iter().filter(|t| {
+            let line = src.lines().nth(t.line as usize).unwrap_or("");
+            let start = t.start_char as usize;
+            line.get(start..start + t.length as usize) == Some("command")
+        }) {
+            assert_ne!(token.token_type, TT_KEYWORD);
+        }
+    }
+
+    #[test]
     fn definition_resolves_local_global_reference() {
         let src = "var answer: int = 42;\nvar copy: int = answer;\n";
         let dir = std::env::temp_dir();

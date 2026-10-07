@@ -1408,7 +1408,7 @@ fn collect_language_words(source: &str, out: &mut Vec<RawToken>) {
             | Token::KwContinue
             | Token::KwTry
             | Token::KwCatch
-            | Token::KwCommand
+            | Token::ShellMarker
             | Token::KwExec => (TT_KEYWORD, MOD_NONE),
             Token::TypeStr
             | Token::TypeInt
