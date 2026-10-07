@@ -538,7 +538,7 @@ fn import_path_completion_lists_only_spar_modules() {
 #[test]
 fn signature_help_tracks_required_and_default_parameters() {
     let declaration =
-        "function vidShrink(input: str, output: str, targetMb: float = 9.3) -> shell { return shell {}; };\n";
+        "function vidShrink(input: str, output: str, targetMb: float = 9.3) -> __shell { return __shell {}; };\n";
     let source = "vidShrink(input: \"in\", ";
     let uri = Url::parse("file:///workspace/main.spar").unwrap();
     let state = SparLanguageServer::analyze(declaration, std::path::Path::new("/workspace"));
@@ -673,8 +673,8 @@ fn document_highlight_tracks_selective_import_origin() {
 #[test]
 fn document_highlight_includes_native_shell_interpolation() {
     let source = concat!(
-        "function show(input: str) -> shell {\n",
-        "    return shell { echo \"${input}\"; };\n",
+        "function show(input: str) -> __shell {\n",
+        "    return __shell { echo \"${input}\"; };\n",
         "};\n",
     );
     let uri = Url::parse("file:///workspace/main.spar").unwrap();
@@ -973,7 +973,7 @@ fn command_resolution_is_non_executing_and_path_aware() {
 #[test]
 fn shell_semantic_tokens_classify_command_flags_and_interpolation() {
     let source =
-        "function demo(input: str) -> shell { return shell { echo -n \"${input}\"; }; };\n";
+        "function demo(input: str) -> __shell { return __shell { echo -n \"${input}\"; }; };\n";
     let program = raw_program_for_source(source).expect("program");
     let mut raw = Vec::new();
     collect_tokens_from_program(&program, source, &mut raw);
@@ -1009,8 +1009,8 @@ fn signature_help_resolves_cross_file_function_group_member() {
 
 #[test]
 fn foreign_shell_does_not_emit_native_shell_semantic_classes() {
-    let source = r#"function main() -> shell {
-    return shell bash {
+    let source = r#"function main() -> __shell {
+    return __shell bash {
         printf "%s" "$HOME"
     };
 };
@@ -1764,8 +1764,8 @@ fn document_symbol_ranges_always_contain_their_names_and_children() {
         "    aliases: int = 1;\n",
         "    prompt: str = \"x\";\n",
         "};\n",
-        "function startup() -> shell {\n",
-        "    return shell { pwd; };\n",
+        "function startup() -> __shell {\n",
+        "    return __shell { pwd; };\n",
         "};\n",
         "struct Thing { n: int; };\n",
         "export var top: int = 1;\n",
@@ -1800,8 +1800,8 @@ fn imported_shell_functions_do_not_leak_tokens_onto_the_import_line() {
     std::fs::write(
         dir.path().join("lib.spar"),
         concat!(
-            "function build(a: str) -> shell {\n",
-            "    return shell {\n",
+            "function build(a: str) -> __shell {\n",
+            "    return __shell {\n",
             "        echo \"${a}\";\n",
             "        ffmpeg -y -i in.mp4 out.mp4;\n",
             "    };\n",
@@ -2533,8 +2533,8 @@ var count: int = values |> countInts();
 fn mixed_pipeline_semantic_tokens_cover_bridges_codecs_and_structured_stage() {
     let source = r#"
 import pkg { where } from "std/data";
-function demo() -> shell {
-    return shell {
+function demo() -> __shell {
+    return __shell {
         printf 'name,age\nObi,24\n'
             | from csv
             |> where(predicate: |row: Record| row.age > 20)
@@ -2603,7 +2603,7 @@ function demo() -> shell {
 
 #[test]
 fn mixed_pipeline_semantic_ranges_survive_utf16_prefixes() {
-    let source = r#"function demo() -> shell { return shell { printf '猫🙂\n' | from lines |> to json; }; };"#;
+    let source = r#"function demo() -> __shell { return __shell { printf '猫🙂\n' | from lines |> to json; }; };"#;
     let tokens = rendered_tokens(source);
     for needle in ["from", "lines", "|>", "to", "json"] {
         assert!(

@@ -664,7 +664,7 @@ fn collect_expr_tokens(
                 .is_some_and(|tail| tail.starts_with('~'));
             if !is_marker {
                 if let Some(token) =
-                    find_ident_token(source, shell.span.start, "shell", TT_KEYWORD, MOD_NONE)
+                    find_ident_token(source, shell.span.start, "__shell", TT_KEYWORD, MOD_NONE)
                 {
                     out.push(token);
                 }

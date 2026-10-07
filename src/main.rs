@@ -2520,8 +2520,8 @@ mod tests {
     #[test]
     fn lsp_formatter_preserves_shell_environment_prefixes() {
         let source = concat!(
-            "function main() -> shell {\n",
-            "    return shell {\n",
+            "function main() -> __shell {\n",
+            "    return __shell {\n",
             "        RUST_LOG=debug cargo check;\n",
             "    };\n",
             "};\n",
@@ -2762,7 +2762,7 @@ mod tests {
         }));
         assert!(
             find_tok(&tokens, "echo", src).is_some(),
-            "native run bodies get the same command highlighting as shell {{}} blocks"
+            "native run bodies get the same command highlighting as __shell {{}} blocks"
         );
     }
 
@@ -3082,11 +3082,11 @@ mod tests {
     #[test]
     fn semantic_tokens_classify_shell_syntax_and_type() {
         let src = concat!(
-            "function plan() -> shell { return shell { echo hi; }; };\n",
-            "function run() -> int { var r: ExecResult = exec shell { true; }; return r.exitCode; };\n",
+            "function plan() -> __shell { return __shell { echo hi; }; };\n",
+            "function run() -> int { var r: ExecResult = exec __shell { true; }; return r.exitCode; };\n",
         );
         let tokens = decode_semantic_tokens(src);
-        assert_eq!(find_tok(&tokens, "shell", src).unwrap().token_type, TT_TYPE);
+        assert_eq!(find_tok(&tokens, "__shell", src).unwrap().token_type, TT_TYPE);
         assert_eq!(
             find_tok(&tokens, "exec", src).unwrap().token_type,
             TT_KEYWORD
@@ -3098,7 +3098,7 @@ mod tests {
                     let line = src.lines().nth(1).unwrap();
                     let start = token.start_char as usize;
                     let end = start + token.length as usize;
-                    line.get(start..end) == Some("shell")
+                    line.get(start..end) == Some("__shell")
                 }
             })
             .expect("shell block keyword not found");
@@ -3432,9 +3432,9 @@ var tool: Tool = Tool(command: command, exec: exec, shell: shell);
 
     #[test]
     fn analyzes_native_shell_with_nested_loops_if_and_command_substitution() {
-        let src = r#"function main() -> shell {
+        let src = r#"function main() -> __shell {
     var files: List<str> = ["one", "two"];
-    return shell {
+    return __shell {
         var mut count: int = 0;
         for outer in files {
             for file in files {
@@ -3839,7 +3839,7 @@ var tool: Tool = Tool(command: command, exec: exec, shell: shell);
 
     #[test]
     fn decoder_completion_offers_native_and_scoc_names() {
-        let source = "shell { df | from ";
+        let source = "__shell { df | from ";
         let items = decoder_completion_items(source, source.len()).expect("decoder completion");
         let labels = items
             .iter()
@@ -3856,7 +3856,7 @@ var tool: Tool = Tool(command: command, exec: exec, shell: shell);
 
     #[test]
     fn decoder_completion_scoc_namespace_includes_streaming_aliases() {
-        let source = "shell { ping 1.1.1.1 | from scoc::";
+        let source = "__shell { ping 1.1.1.1 | from scoc::";
         let items = decoder_completion_items(source, source.len()).expect("SCOC completion");
         let labels = items
             .iter()
@@ -3876,7 +3876,7 @@ var tool: Tool = Tool(command: command, exec: exec, shell: shell);
 
     #[test]
     fn decoder_completion_codec_namespace_includes_native_aliases() {
-        let source = "shell { cat x | from codec::";
+        let source = "__shell { cat x | from codec::";
         let items = decoder_completion_items(source, source.len()).expect("codec completion");
         let labels = items
             .iter()
@@ -3894,7 +3894,7 @@ var tool: Tool = Tool(command: command, exec: exec, shell: shell);
 
     #[test]
     fn decoder_completion_custom_namespace_is_recognized_but_empty() {
-        let source = "shell { cat x | from custom::";
+        let source = "__shell { cat x | from custom::";
         let items =
             decoder_completion_items(source, source.len()).expect("custom completion context");
         assert!(
@@ -3905,7 +3905,7 @@ var tool: Tool = Tool(command: command, exec: exec, shell: shell);
 
     #[test]
     fn decoder_option_completion_is_capability_aware() {
-        let source = "shell { df | from df(";
+        let source = "__shell { df | from df(";
         let items = decoder_completion_items(source, source.len()).expect("df options");
         let labels = items
             .iter()
@@ -3915,7 +3915,7 @@ var tool: Tool = Tool(command: command, exec: exec, shell: shell);
         assert!(labels.contains(&"streaming"), "{labels:?}");
         assert!(!labels.contains(&"ignoreErrors"), "{labels:?}");
 
-        let source = "shell { ping 1.1.1.1 | from ping(";
+        let source = "__shell { ping 1.1.1.1 | from ping(";
         let items = decoder_completion_items(source, source.len()).expect("ping options");
         let labels = items
             .iter()
@@ -3928,7 +3928,7 @@ var tool: Tool = Tool(command: command, exec: exec, shell: shell);
 
     #[test]
     fn decoder_option_completion_does_not_repeat_used_options() {
-        let source = "shell { ping 1.1.1.1 | from ping(raw: true, ";
+        let source = "__shell { ping 1.1.1.1 | from ping(raw: true, ";
         let items = decoder_completion_items(source, source.len()).expect("remaining ping options");
         let labels = items
             .iter()
@@ -3941,7 +3941,7 @@ var tool: Tool = Tool(command: command, exec: exec, shell: shell);
 
     #[test]
     fn decoder_hover_describes_scoc_parser_and_alias() {
-        let source = "shell { df | from df }";
+        let source = "__shell { df | from df }";
         let offset = source.rfind("df").unwrap();
         let hover = decoder_hover_at(source, offset).expect("df decoder hover");
         assert!(hover.contains("SCOC command-output parser"), "{hover}");
@@ -3951,7 +3951,7 @@ var tool: Tool = Tool(command: command, exec: exec, shell: shell);
         assert!(hover.contains("Raw mode: yes"), "{hover}");
         assert!(hover.contains("Streaming: no"), "{hover}");
 
-        let source = "shell { ping 1.1.1.1 | from scoc::ping-s }";
+        let source = "__shell { ping 1.1.1.1 | from scoc::ping-s }";
         let offset = source.rfind("ping-s").unwrap();
         let hover = decoder_hover_at(source, offset).expect("ping-s alias hover");
         assert!(hover.contains("compatibility alias for `ping`"), "{hover}");
@@ -3964,19 +3964,19 @@ var tool: Tool = Tool(command: command, exec: exec, shell: shell);
 
         let cases = [
             (
-                "function main() -> shell { return shell { printf x | from does-not-exist; }; };",
+                "function main() -> __shell { return __shell { printf x | from does-not-exist; }; };",
                 "unknown SCOC parser `does-not-exist`",
             ),
             (
-                "function main() -> shell { return shell { printf x | from df(nope: true); }; };",
+                "function main() -> __shell { return __shell { printf x | from df(nope: true); }; };",
                 "unknown option `nope`",
             ),
             (
-                "function main() -> shell { return shell { printf x | from df(raw: \"yes\"); }; };",
+                "function main() -> __shell { return __shell { printf x | from df(raw: \"yes\"); }; };",
                 "decoder option `raw` expects bool",
             ),
             (
-                "function main() -> shell { return shell { printf x | from df(streaming: true); }; };",
+                "function main() -> __shell { return __shell { printf x | from df(streaming: true); }; };",
                 "does not support streaming",
             ),
         ];
@@ -3998,7 +3998,7 @@ var tool: Tool = Tool(command: command, exec: exec, shell: shell);
 
     #[test]
     fn semantic_tokens_classify_decoder_namespace_name_and_option() {
-        let src = "function main() -> shell { return shell { printf x | from scoc::ping(raw: true); }; };\n";
+        let src = "function main() -> __shell { return __shell { printf x | from scoc::ping(raw: true); }; };\n";
         let tokens = decode_semantic_tokens(src);
         assert_eq!(
             find_tok(&tokens, "from", src).unwrap().token_type,

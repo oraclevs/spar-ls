@@ -353,7 +353,7 @@ fn call_context(source: &str, offset: usize) -> Option<EditorContext> {
         }
     }
     let callee = before[start..end].trim().to_string();
-    if callee.is_empty() || matches!(callee.as_str(), "if" | "for" | "fn" | "function" | "task" | "shell") {
+    if callee.is_empty() || matches!(callee.as_str(), "if" | "for" | "fn" | "function" | "task" | "shell" | "__shell") {
         return None;
     }
     let leading = before[..start].trim_end();

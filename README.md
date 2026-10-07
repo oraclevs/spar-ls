@@ -71,7 +71,7 @@ Clients advertising standard LSP snippet support may receive required-argument c
 
 ## Native shell semantics
 
-Native `shell { ... }` expressions expose these custom semantic token types through the standard LSP semantic-token protocol:
+Native shell bodies (`run { ... }`, `ShellResult` functions, `~` statements) expose these custom semantic token types through the standard LSP semantic-token protocol:
 
 - `shellCommand`
 - `shellBuiltin`

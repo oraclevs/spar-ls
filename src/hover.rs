@@ -807,7 +807,7 @@ fn local_binding_hover_at(state: &DocumentState, pos: Position) -> Option<String
 /// Hover text for the optional shell / OS words in `run [shell] [os] { }`.
 fn run_header_hover(word: &str) -> Option<String> {
     let text = match word {
-        "spar" => "**spar** \u{2014} run this block with the native Spar shell language (the default). `${expr}`, `$HOME` and `$(cmd)` work as in `shell { }`; runs in-process on every OS.",
+        "spar" => "**spar** \u{2014} run this block with the native Spar shell language (the default). `${expr}`, `$HOME` and `$(cmd)` work as in a task body; runs in-process on every OS.",
         "bash" => "**bash** \u{2014} run this block with `bash -c`. The body is raw bash; `${expr}` still interpolates Spar values.",
         "linux" | "macos" | "windows" => {
             return Some(format!(
