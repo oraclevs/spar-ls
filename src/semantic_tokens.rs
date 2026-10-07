@@ -658,14 +658,16 @@ fn collect_expr_tokens(
             }
         }
         Expr::Shell(shell) | Expr::ExecShell(shell) => {
-            let keyword = source
+            // A `~` marker statement has no keyword word to highlight.
+            let is_marker = source
                 .get(shell.span.start..)
-                .filter(|tail| tail.starts_with("command"))
-                .map_or("shell", |_| "command");
-            if let Some(token) =
-                find_ident_token(source, shell.span.start, keyword, TT_KEYWORD, MOD_NONE)
-            {
-                out.push(token);
+                .is_some_and(|tail| tail.starts_with('~'));
+            if !is_marker {
+                if let Some(token) =
+                    find_ident_token(source, shell.span.start, "shell", TT_KEYWORD, MOD_NONE)
+                {
+                    out.push(token);
+                }
             }
             collect_shell_semantic_tokens(shell, source, kinds, out);
         }

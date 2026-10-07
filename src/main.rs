@@ -3082,15 +3082,11 @@ mod tests {
     #[test]
     fn semantic_tokens_classify_shell_syntax_and_type() {
         let src = concat!(
-            "function plan() -> shell { return command echo hi; };\n",
+            "function plan() -> shell { return shell { echo hi; }; };\n",
             "function run() -> int { var r: ExecResult = exec shell { true; }; return r.exitCode; };\n",
         );
         let tokens = decode_semantic_tokens(src);
         assert_eq!(find_tok(&tokens, "shell", src).unwrap().token_type, TT_TYPE);
-        assert_eq!(
-            find_tok(&tokens, "command", src).unwrap().token_type,
-            TT_KEYWORD
-        );
         assert_eq!(
             find_tok(&tokens, "exec", src).unwrap().token_type,
             TT_KEYWORD
