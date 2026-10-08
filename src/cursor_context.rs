@@ -204,10 +204,6 @@ fn import_context(source: &str, offset: usize) -> Option<EditorContext> {
         return None;
     }
     let package = trimmed.starts_with("import pkg ") || trimmed.starts_with("import pkg\n");
-    let type_only = trimmed.starts_with("import type ")
-        || trimmed.starts_with("import type\n")
-        || trimmed.starts_with("import pkg type ")
-        || trimmed.starts_with("import pkg type\n");
 
     // If the cursor is in a quoted import path, preserve that string as an
     // import-path context instead of suppressing ordinary string completion.
@@ -239,22 +235,36 @@ fn import_context(source: &str, offset: usize) -> Option<EditorContext> {
         return Some(EditorContext::Expression);
     }
 
+    // Past the `{` and before any `}`: the shared module owns the rest.
+    let Some(cursor) = spar::intel::import_context(source, offset) else {
+        return Some(EditorContext::Expression);
+    };
+    // The editor treated every comma segment as listed, including the one
+    // under the cursor (`a as |` must not offer `a`, nor the typed word).
+    let mut already = cursor.already;
+    if !cursor.typed.is_empty() {
+        already.insert(cursor.typed.clone());
+    }
     let body_end = close.unwrap_or(stmt.len());
     let body = &stmt[open + 1..body_end];
-    let already = body
-        .split(',')
-        .filter_map(|part| {
-            let name = part.split_whitespace().next()?;
-            (!name.is_empty()).then(|| name.to_string())
-        })
-        .collect::<HashSet<_>>();
+    let cursor_in_body = local - (open + 1);
+    let mut seg_start = 0usize;
+    for part in body.split(',') {
+        let seg_end = seg_start + part.len();
+        if cursor_in_body >= seg_start && cursor_in_body <= seg_end {
+            if let Some(name) = part.split_whitespace().next() {
+                already.insert(name.to_string());
+            }
+        }
+        seg_start = seg_end + 1;
+    }
 
     Some(EditorContext::SelectiveImport {
-        type_only,
+        type_only: cursor.type_only,
         package,
         path: quoted_import_path(stmt),
         already,
-        close_at: close.map(|relative| start + relative),
+        close_at: cursor.close_at,
     })
 }
 

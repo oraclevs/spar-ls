@@ -2989,3 +2989,151 @@ fn completion_offers_local_consts() {
     ));
     assert!(names.contains(&"step".to_string()), "{names:?}");
 }
+
+fn import_parity_dump(source_marked: &str, base: &std::path::Path) -> Vec<String> {
+    let offset = source_marked.find('|').expect("cursor marker");
+    let clean = source_marked.replacen('|', "", 1);
+    let EditorContext::SelectiveImport { type_only, package, path, already, .. } =
+        editor_context(&clean, None, offset)
+    else {
+        return vec!["<not selective import>".to_string()];
+    };
+    let Some(path) = path else { return vec!["<no path>".to_string()] };
+    let Some(items) = selective_import_completion_items(base, &path, package, type_only, &already)
+    else {
+        return vec!["<none>".to_string()];
+    };
+    items
+        .iter()
+        .map(|item| {
+            let docs = item.documentation.as_ref().map(|d| match d {
+                Documentation::String(v) => v.clone(),
+                Documentation::MarkupContent(c) => c.value.clone(),
+            });
+            let id = item.data.as_ref().and_then(|d| d.get("symbolId")).and_then(|v| v.as_str());
+            let origin = item.data.as_ref().and_then(|d| d.get("origin")).and_then(|v| v.as_str());
+            format!(
+                "{}|{:?}|{:?}|{:?}|{:?}|{:?}",
+                item.label, item.kind, item.detail, docs, item.filter_text, (id.map(|s| s.replace(base.to_string_lossy().as_ref(), "<TMP>")), origin)
+            )
+        })
+        .collect()
+}
+
+// Expected values recorded from the pre-refactor implementation.
+fn parity_all() -> Vec<&'static str> {
+    vec![
+        "Mode|Some(Enum)|Some(\"enum\")|None|Some(\"Mode\")|(Some(\"file://<TMP>/lib.spar#enum:Mode:222:226\"), Some(\"lib.spar\"))",
+        "Tools|Some(Module)|Some(\"function group\")|None|Some(\"Tools\")|(Some(\"file://<TMP>/lib.spar#function-group:Tools:248:261\"), Some(\"lib.spar\"))",
+        "User|Some(Struct)|Some(\"struct\")|None|Some(\"User\")|(Some(\"file://<TMP>/lib.spar#struct:User:187:193\"), Some(\"lib.spar\"))",
+        "count|Some(Variable)|Some(\"int\")|Some(\"A counter.\")|Some(\"count\")|(Some(\"file://<TMP>/lib.spar#variable:count:160:163\"), Some(\"lib.spar\"))",
+        "greet|Some(Function)|Some(\"greet(name: str, loud: bool = false) -> str\")|Some(\"Greets a user.\")|Some(\"greet\")|(Some(\"file://<TMP>/lib.spar#function:greet:28:33\"), Some(\"lib.spar\"))",
+    ]
+}
+
+fn parity_without_count() -> Vec<&'static str> {
+    vec![
+        "Mode|Some(Enum)|Some(\"enum\")|None|Some(\"Mode\")|(Some(\"file://<TMP>/lib.spar#enum:Mode:222:226\"), Some(\"lib.spar\"))",
+        "Tools|Some(Module)|Some(\"function group\")|None|Some(\"Tools\")|(Some(\"file://<TMP>/lib.spar#function-group:Tools:248:261\"), Some(\"lib.spar\"))",
+        "User|Some(Struct)|Some(\"struct\")|None|Some(\"User\")|(Some(\"file://<TMP>/lib.spar#struct:User:187:193\"), Some(\"lib.spar\"))",
+        "greet|Some(Function)|Some(\"greet(name: str, loud: bool = false) -> str\")|Some(\"Greets a user.\")|Some(\"greet\")|(Some(\"file://<TMP>/lib.spar#function:greet:28:33\"), Some(\"lib.spar\"))",
+    ]
+}
+
+fn parity_without_user() -> Vec<&'static str> {
+    vec![
+        "Mode|Some(Enum)|Some(\"enum\")|None|Some(\"Mode\")|(Some(\"file://<TMP>/lib.spar#enum:Mode:222:226\"), Some(\"lib.spar\"))",
+        "Tools|Some(Module)|Some(\"function group\")|None|Some(\"Tools\")|(Some(\"file://<TMP>/lib.spar#function-group:Tools:248:261\"), Some(\"lib.spar\"))",
+        "count|Some(Variable)|Some(\"int\")|Some(\"A counter.\")|Some(\"count\")|(Some(\"file://<TMP>/lib.spar#variable:count:160:163\"), Some(\"lib.spar\"))",
+        "greet|Some(Function)|Some(\"greet(name: str, loud: bool = false) -> str\")|Some(\"Greets a user.\")|Some(\"greet\")|(Some(\"file://<TMP>/lib.spar#function:greet:28:33\"), Some(\"lib.spar\"))",
+    ]
+}
+
+#[test]
+fn import_completion_output_matches_recorded_pre_refactor_values() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        temp.path().join("lib.spar"),
+        concat!(
+            "/// Greets a user.\n",
+            "function greet(name: str, loud: bool = false) -> str { return name; };\n",
+            "private function secret() -> int { return 0; };\n",
+            "/// A counter.\n",
+            "export var count: int = 1;\n",
+            "export struct User { name: str; };\n",
+            "export enum Mode { Fast, Safe };\n",
+            "functionGroup Tools { function run(input: str) -> int { return 0; } };\n",
+            "var hidden: int = 2;\n",
+        ),
+    )
+    .unwrap();
+    let dump = |src: &str| import_parity_dump(src, temp.path());
+    assert_eq!(dump("import { | } from \"lib.spar\";"), parity_all());
+    assert_eq!(dump("import { gr| } from \"lib.spar\";"), parity_all());
+    assert_eq!(dump("import { count, | } from \"lib.spar\";"), parity_without_count());
+    assert_eq!(dump("import { count, us| } from \"lib.spar\";"), parity_without_count());
+    // The word under the cursor counts as already listed.
+    assert_eq!(dump("import { User| } from \"lib.spar\";"), parity_without_user());
+
+    // The stdlib lives inside the spar checkout; drop the checkout prefix.
+    let package = dump("import pkg { | } from \"std/fs\";")
+        .into_iter()
+        .map(|line| match (line.find("file://"), line.find("/spar/stdlib")) {
+            (Some(from), Some(to)) => format!("{}file://{}", &line[..from], &line[to..]),
+            _ => line,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(package.len(), 15);
+    assert_eq!(
+        package.iter().map(|line| line.split('|').next().unwrap()).collect::<Vec<_>>(),
+        vec![
+            "FileMetadata", "appendText", "copy", "createDir", "exists", "isDir", "isFile",
+            "metadata", "move", "readBytes", "readText", "removeDir", "removeFile",
+            "writeBytes", "writeText",
+        ]
+    );
+    for expected in [
+        "FileMetadata|Some(Struct)|Some(\"struct\")|None|Some(\"FileMetadata\")|(Some(\"file:///spar/stdlib/src/fs.spar#struct:FileMetadata:7:13\"), Some(\"std/fs\"))",
+        "readText|Some(Function)|Some(\"readText(path: str) -> str\")|None|Some(\"readText\")|(Some(\"file:///spar/stdlib/src/fs.spar#function:readText:111:119\"), Some(\"std/fs\"))",
+        "createDir|Some(Function)|Some(\"createDir(path: str, recursive: bool) -> void\")|None|Some(\"createDir\")|(Some(\"file:///spar/stdlib/src/fs.spar#function:createDir:950:959\"), Some(\"std/fs\"))",
+    ] {
+        assert!(package.iter().any(|line| line == expected), "missing {expected}");
+    }
+}
+
+#[test]
+fn import_completion_callable_variable_keeps_callable_symbol_id() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        temp.path().join("lib.spar"),
+        "export var transform: fn(value: int) -> int = |value: int| value + 1;\n",
+    )
+    .unwrap();
+    assert_eq!(
+        import_parity_dump("import { | } from \"lib.spar\";", temp.path()),
+        vec![
+            "transform|Some(Function)|Some(\"fn(value: int) -> int\")|None|Some(\"transform\")|(Some(\"file://<TMP>/lib.spar#callable:transform:7:10\"), Some(\"lib.spar\"))"
+        ]
+    );
+}
+
+#[test]
+fn import_context_adapter_keeps_editor_semantics() {
+    // Alias position: the name before `as` and the cursor segment are listed.
+    match context_from_marked("import { a as | } from \"lib.spar\";") {
+        EditorContext::SelectiveImport { already, .. } => {
+            assert!(already.contains("a"), "{already:?}");
+        }
+        other => panic!("{other:?}"),
+    }
+    // The word under the cursor counts as listed.
+    match context_from_marked("import { cou|, other } from \"lib.spar\";") {
+        EditorContext::SelectiveImport { already, .. } => {
+            assert!(already.contains("cou") && already.contains("other"), "{already:?}");
+        }
+        other => panic!("{other:?}"),
+    }
+    // Before `{` and after `}` an import statement offers no identifiers.
+    assert_eq!(context_from_marked("import |{ a } from \"lib.spar\";"), EditorContext::Expression);
+    assert_eq!(context_from_marked("import { a } fr|om \"lib.spar\";"), EditorContext::Expression);
+}

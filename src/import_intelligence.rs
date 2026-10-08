@@ -1,30 +1,5 @@
 // ── Import/module IntelliSense ────────────────────────────────────────────────
 
-fn resolve_import_for_editor(
-    base_dir: &std::path::Path,
-    path: &str,
-    package: bool,
-) -> Option<(PathBuf, String, SymbolTable)> {
-    let options = SparLanguageServer::compile_options(base_dir);
-    let mut loader = ImportLoader::new(base_dir);
-    if let Some(locator) = options.locator {
-        loader = loader.with_locator(locator);
-    }
-    let decl = spar::ast::ImportDecl {
-        path: path.to_string(),
-        package,
-        kind: spar::ast::ImportKind::Selective(Vec::new()),
-        span: Span::dummy(),
-    };
-    let resolved = loader.resolve_import(&decl).ok()?;
-    let source = std::fs::read_to_string(&resolved.path).ok()?;
-    let mut compile = CompileOptions::for_path(&resolved.path);
-    compile.evaluate = false;
-    compile.locator = resolved.locator;
-    let compilation = Compiler::new(compile).compile(&source);
-    Some((resolved.path, source, compilation.symbols?))
-}
-
 fn import_symbol_id(uri: &Url, kind: IndexedSymbolKind, name: &str, span: &Span) -> String {
     SymbolId::new(uri, kind, name, span).0
 }
@@ -37,15 +12,6 @@ fn completion_data(symbol_id: String, origin: &str) -> serde_json::Value {
     })
 }
 
-fn declaration_documentation(source: &str, start: usize) -> Option<Documentation> {
-    leading_documentation(source, start).map(|value| {
-        Documentation::MarkupContent(MarkupContent {
-            kind: MarkupKind::Markdown,
-            value,
-        })
-    })
-}
-
 fn selective_import_completion_items(
     base_dir: &std::path::Path,
     path: &str,
@@ -53,148 +19,54 @@ fn selective_import_completion_items(
     type_only: bool,
     already: &HashSet<String>,
 ) -> Option<Vec<CompletionItem>> {
-    let (resolved_path, source, symbols) = resolve_import_for_editor(base_dir, path, package)?;
-    let uri = Url::from_file_path(&resolved_path).ok()?;
-    let raw_program = raw_program_for_source(&source)?;
-    let mut items = Vec::new();
-
-    // Keep this list aligned with Spar's loader::splice_selective export
-    // contract. Compiler SymbolTable contains prelude and transitively spliced
-    // symbols, so it is metadata-only here; legal import candidates come from
-    // declarations physically owned by the resolved source file.
-    for item in &raw_program.items {
-        match item {
-            TopLevelItem::Var(decl) if decl.exported && !type_only => {
-                if already.contains(&decl.name) { continue; }
-                let detail = symbols.globals.get(&decl.name).and_then(|entry| match entry {
-                    GlobalEntry::Var { ty, .. } => Some(format_spar_type(ty)),
-                    _ => None,
-                });
-                let indexed_kind = match symbols.globals.get(&decl.name) {
-                    Some(GlobalEntry::Var {
-                        ty: spar::ast::SparType::Function { .. },
-                        ..
-                    }) => IndexedSymbolKind::Callable,
-                    _ => IndexedSymbolKind::Variable,
-                };
-                items.push(CompletionItem {
-                    label: decl.name.clone(),
-                    kind: Some(if indexed_kind == IndexedSymbolKind::Callable {
-                        CompletionItemKind::FUNCTION
-                    } else {
-                        CompletionItemKind::VARIABLE
-                    }),
-                    detail,
-                    filter_text: Some(decl.name.clone()),
-                    data: Some(completion_data(
-                        import_symbol_id(&uri, indexed_kind, &decl.name, &decl.span),
-                        path,
-                    )),
-                    documentation: declaration_documentation(&source, decl.span.start),
-                    ..Default::default()
-                });
+    let target = if package {
+        spar::intel::ImportTarget::Package(path.to_string())
+    } else {
+        spar::intel::ImportTarget::File(path.to_string())
+    };
+    let exports = spar::intel::exports_of(&target, base_dir, type_only, already).ok()?;
+    let mut items = Vec::with_capacity(exports.len());
+    for export in exports {
+        let uri = Url::from_file_path(&export.file).ok()?;
+        // `ExportKind::Function` covers both `function` declarations (detail is
+        // a `name(...)` signature) and function-typed `export var`s (detail is
+        // the `fn(...)` type), which the index files as callables.
+        let (indexed_kind, kind) = match export.kind {
+            spar::intel::ExportKind::Function
+                if export.detail.as_deref().is_some_and(|d| d.starts_with("fn(")) =>
+            {
+                (IndexedSymbolKind::Callable, CompletionItemKind::FUNCTION)
             }
-            TopLevelItem::Struct(decl) if decl.exported && !decl.private => {
-                let name = &decl.name;
-                if already.contains(name) { continue; }
-                let indexed_kind = IndexedSymbolKind::Struct;
-                items.push(CompletionItem {
-                    label: name.clone(),
-                    kind: Some(CompletionItemKind::STRUCT),
-                    detail: Some("struct".to_string()),
-                    filter_text: Some(name.clone()),
-                    data: Some(completion_data(
-                        import_symbol_id(&uri, indexed_kind, name, &decl.span),
-                        path,
-                    )),
-                    documentation: declaration_documentation(&source, decl.span.start),
-                    ..Default::default()
-                });
+            spar::intel::ExportKind::Function => {
+                (IndexedSymbolKind::Function, CompletionItemKind::FUNCTION)
             }
-            TopLevelItem::Function(decl) if !decl.is_private && !type_only => {
-                if already.contains(&decl.name) { continue; }
-                let (detail, span) = if let Some(entry) = symbols.functions.get(&decl.name) {
-                    let signature = signature_from_entry(
-                        &decl.name,
-                        entry,
-                        &source,
-                        Some(decl),
-                        Some(path.to_string()),
-                    );
-                    (Some(signature.label()), &entry.span)
-                } else {
-                    (None, &decl.span)
-                };
-                items.push(CompletionItem {
-                    label: decl.name.clone(),
-                    kind: Some(CompletionItemKind::FUNCTION),
-                    detail,
-                    filter_text: Some(decl.name.clone()),
-                    data: Some(completion_data(
-                        import_symbol_id(&uri, IndexedSymbolKind::Function, &decl.name, span),
-                        path,
-                    )),
-                    documentation: declaration_documentation(&source, decl.span.start),
-                    ..Default::default()
-                });
+            spar::intel::ExportKind::Variable => {
+                (IndexedSymbolKind::Variable, CompletionItemKind::VARIABLE)
             }
-            TopLevelItem::Type(decl) if decl.exported => {
-                if already.contains(&decl.name) { continue; }
-                let span = symbols.types.get(&decl.name).map(|entry| &entry.span).unwrap_or(&decl.span);
-                items.push(CompletionItem {
-                    label: decl.name.clone(),
-                    kind: Some(CompletionItemKind::CLASS),
-                    detail: Some("type".to_string()),
-                    filter_text: Some(decl.name.clone()),
-                    data: Some(completion_data(
-                        import_symbol_id(&uri, IndexedSymbolKind::Type, &decl.name, span),
-                        path,
-                    )),
-                    documentation: declaration_documentation(&source, decl.span.start),
-                    ..Default::default()
-                });
+            spar::intel::ExportKind::Struct => {
+                (IndexedSymbolKind::Struct, CompletionItemKind::STRUCT)
             }
-            TopLevelItem::Enum(decl) if decl.exported => {
-                if already.contains(&decl.name) { continue; }
-                let span = symbols.enums.get(&decl.name).map(|entry| &entry.span).unwrap_or(&decl.span);
-                items.push(CompletionItem {
-                    label: decl.name.clone(),
-                    kind: Some(CompletionItemKind::ENUM),
-                    detail: Some("enum".to_string()),
-                    filter_text: Some(decl.name.clone()),
-                    data: Some(completion_data(
-                        import_symbol_id(&uri, IndexedSymbolKind::Enum, &decl.name, span),
-                        path,
-                    )),
-                    documentation: declaration_documentation(&source, decl.span.start),
-                    ..Default::default()
-                });
+            spar::intel::ExportKind::Enum => (IndexedSymbolKind::Enum, CompletionItemKind::ENUM),
+            spar::intel::ExportKind::Type => (IndexedSymbolKind::Type, CompletionItemKind::CLASS),
+            spar::intel::ExportKind::Group => {
+                (IndexedSymbolKind::FunctionGroup, CompletionItemKind::MODULE)
             }
-            TopLevelItem::FunctionGroup(decl) if !decl.is_private && !type_only => {
-                if already.contains(&decl.name) { continue; }
-                let span = symbols
-                    .function_groups
-                    .get(&decl.name)
-                    .map(|entry| &entry.span)
-                    .unwrap_or(&decl.span);
-                items.push(CompletionItem {
-                    label: decl.name.clone(),
-                    kind: Some(CompletionItemKind::MODULE),
-                    detail: Some("function group".to_string()),
-                    filter_text: Some(decl.name.clone()),
-                    data: Some(completion_data(
-                        import_symbol_id(&uri, IndexedSymbolKind::FunctionGroup, &decl.name, span),
-                        path,
-                    )),
-                    documentation: declaration_documentation(&source, decl.span.start),
-                    ..Default::default()
-                });
-            }
-            _ => {}
-        }
+        };
+        items.push(CompletionItem {
+            label: export.name.clone(),
+            kind: Some(kind),
+            detail: export.detail,
+            filter_text: Some(export.name.clone()),
+            data: Some(completion_data(
+                import_symbol_id(&uri, indexed_kind, &export.name, &export.span),
+                path,
+            )),
+            documentation: export.doc.map(|value| {
+                Documentation::MarkupContent(MarkupContent { kind: MarkupKind::Markdown, value })
+            }),
+            ..Default::default()
+        });
     }
-
-    items.sort_by(|a, b| a.label.cmp(&b.label));
     Some(items)
 }
 
