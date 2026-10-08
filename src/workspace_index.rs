@@ -99,21 +99,50 @@ struct CallableSignature {
 
 impl CallableSignature {
     fn label(&self) -> String {
-        let params = self
-            .params
-            .iter()
-            .map(|param| {
-                let mut rendered = format!("{}: {}", param.name, param.ty);
-                if param.has_default {
-                    rendered.push_str(" = ");
-                    rendered.push_str(param.default_repr.as_deref().unwrap_or("…"));
-                }
-                rendered
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
-        let prefix = if self.is_async { "async " } else { "" };
-        format!("{prefix}{}({params}) -> {}", self.name, self.return_type)
+        spar::intel::SignatureInfo::from(self.clone()).label()
+    }
+}
+
+impl From<CallableSignature> for spar::intel::SignatureInfo {
+    fn from(sig: CallableSignature) -> Self {
+        spar::intel::SignatureInfo {
+            name: sig.name,
+            params: sig
+                .params
+                .into_iter()
+                .map(|param| spar::intel::SignatureParam {
+                    name: param.name,
+                    ty: param.ty,
+                    default: param.has_default.then(|| param.default_repr.unwrap_or_else(|| "…".to_string())),
+                })
+                .collect(),
+            ret: Some(sig.return_type),
+            active_param: 0,
+            doc: sig.origin.map(|origin| format!("Defined in {origin}")),
+            is_async: sig.is_async,
+        }
+    }
+}
+
+impl From<spar::intel::SignatureInfo> for CallableSignature {
+    fn from(info: spar::intel::SignatureInfo) -> Self {
+        CallableSignature {
+            name: info.name,
+            params: info
+                .params
+                .into_iter()
+                .map(|param| CallableParam {
+                    name: param.name,
+                    ty: param.ty,
+                    has_default: param.default.is_some(),
+                    default_repr: param.default.filter(|d| d != "…"),
+                })
+                .collect(),
+            return_type: info.ret.unwrap_or_default(),
+            is_async: info.is_async,
+            origin: info.doc.map(|doc| doc.strip_prefix("Defined in ").map(str::to_string).unwrap_or(doc)),
+            argument_style: CallableArgumentStyle::Named,
+        }
     }
 }
 
@@ -177,10 +206,6 @@ fn span_to_lsp_range(source: &str, span: &Span) -> Range {
     }
 }
 
-fn expr_source(expr: &spar::ast::Expr) -> Option<String> {
-    Some(spar::formatter::format_expression(expr))
-}
-
 fn signature_from_entry(
     name: &str,
     entry: &FunctionEntry,
@@ -188,40 +213,7 @@ fn signature_from_entry(
     raw_decl: Option<&spar::ast::FunctionDecl>,
     origin: Option<String>,
 ) -> CallableSignature {
-    let raw_defaults = raw_decl
-        .map(|decl| {
-            decl.params
-                .iter()
-                .map(|param| {
-                    (
-                        param.name.clone(),
-                        param
-                            .default
-                            .as_ref()
-                            .and_then(expr_source),
-                    )
-                })
-                .collect::<HashMap<_, _>>()
-        })
-        .unwrap_or_default();
-
-    CallableSignature {
-        name: name.to_string(),
-        params: entry
-            .params
-            .iter()
-            .map(|(param_name, ty)| CallableParam {
-                name: param_name.clone(),
-                ty: format_spar_type(ty),
-                has_default: entry.default_params.contains(param_name),
-                default_repr: raw_defaults.get(param_name).cloned().flatten(),
-            })
-            .collect(),
-        return_type: format_spar_type(&entry.ret),
-        is_async: entry.is_async,
-        origin,
-        argument_style: CallableArgumentStyle::Named,
-    }
+    spar::intel::signature::from_entry(name, entry, raw_decl, origin.map(|o| format!("Defined in {o}"))).into()
 }
 
 fn signature_from_callable_type(
