@@ -1,21 +1,14 @@
 // ── Completion builders ───────────────────────────────────────────────────────
 
 fn keyword_items() -> Vec<CompletionItem> {
-    [
-        // declaration keywords
-        "var", "const", "export", "private", "import", "dynamic", "as", "struct", "type", "fn",
-        "function", "schema", "task", "try", "catch", // control keywords
-        "if", "else", "for", "while", "loop", "in", "break", "continue", "return",
-        "mut", // literals
-        "true", "false",
-    ]
-    .iter()
-    .map(|kw| CompletionItem {
-        label: kw.to_string(),
-        kind: Some(CompletionItemKind::KEYWORD),
-        ..Default::default()
-    })
-    .collect()
+    spar::intel::scope::KEYWORDS
+        .iter()
+        .map(|kw| CompletionItem {
+            label: kw.to_string(),
+            kind: Some(CompletionItemKind::KEYWORD),
+            ..Default::default()
+        })
+        .collect()
 }
 
 fn package_metadata_completion_items(
@@ -1213,16 +1206,14 @@ fn native_function_hover_at(
 }
 
 fn type_keyword_items() -> Vec<CompletionItem> {
-    [
-        "int", "float", "str", "bool", "Any", "Record", "List", "Map", "Option", "Result", "ShellResult",
-    ]
-    .iter()
-    .map(|kw| CompletionItem {
-        label: kw.to_string(),
-        kind: Some(CompletionItemKind::KEYWORD),
-        ..Default::default()
-    })
-    .collect()
+    spar::intel::scope::TYPE_KEYWORDS
+        .iter()
+        .map(|kw| CompletionItem {
+            label: kw.to_string(),
+            kind: Some(CompletionItemKind::KEYWORD),
+            ..Default::default()
+        })
+        .collect()
 }
 
 fn constructor_completion_items(
@@ -1277,21 +1268,15 @@ fn constructor_completion_items(
 }
 
 fn builtin_items() -> Vec<CompletionItem> {
-    [
-        ("env", "(name: str) -> str"),
-        ("int", "(value: int | float | str) -> int"),
-        ("float", "(value: int | float | str) -> float"),
-        ("str", "(value: int | float | bool | str) -> str"),
-        ("bool", "(value: str | bool) -> bool"),
-    ]
-    .iter()
-    .map(|(name, sig)| CompletionItem {
-        label: name.to_string(),
-        kind: Some(CompletionItemKind::FUNCTION),
-        detail: Some(sig.to_string()),
-        ..Default::default()
-    })
-    .collect()
+    spar::intel::scope::BUILTIN_FUNCTIONS
+        .iter()
+        .map(|(name, sig)| CompletionItem {
+            label: name.to_string(),
+            kind: Some(CompletionItemKind::FUNCTION),
+            detail: Some(sig.to_string()),
+            ..Default::default()
+        })
+        .collect()
 }
 
 fn function_completion_items(

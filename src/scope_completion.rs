@@ -6,28 +6,21 @@ fn with_tier(mut item: CompletionItem, tier: u8) -> CompletionItem {
 }
 
 fn scope_completion_items(names: &[ScopeName]) -> Vec<CompletionItem> {
-    let mut seen = HashSet::new();
-    names
-        .iter()
-        .rev() // innermost declaration wins on shadowing
-        .filter(|scope| seen.insert(scope.name.clone()))
-        .map(|scope| {
-            with_tier(
-                CompletionItem {
-                    label: scope.name.clone(),
-                    kind: Some(CompletionItemKind::VARIABLE),
-                    detail: scope.ty.clone(),
-                    label_details: Some(CompletionItemLabelDetails {
-                        detail: None,
-                        description: Some(match scope.kind {
-                            ScopeNameKind::Parameter => "parameter".to_string(),
-                            ScopeNameKind::Variable => "local".to_string(),
-                        }),
-                    }),
-                    ..Default::default()
-                },
-                0,
-            )
+    spar::intel::scope::local_items(names)
+        .into_iter()
+        .map(|item| CompletionItem {
+            label: item.label,
+            kind: Some(CompletionItemKind::VARIABLE),
+            detail: item.detail,
+            label_details: Some(CompletionItemLabelDetails {
+                detail: None,
+                description: Some(match item.kind {
+                    spar::intel::IntelKind::Parameter => "parameter".to_string(),
+                    _ => "local".to_string(),
+                }),
+            }),
+            sort_text: item.sort_text,
+            ..Default::default()
         })
         .collect()
 }
