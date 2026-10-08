@@ -69,6 +69,7 @@ fn indexed_method_items(index: &WorkspaceIndex, uri: &Url, owner: &str, static_r
 /// cursor is in a member-access position and these are the members, possibly
 /// none: callers must not fall back to general expression completion. `None`
 /// means this is not a member access.
+#[cfg(test)]
 fn typed_member_items_indexed(
     source: &str,
     offset: usize,

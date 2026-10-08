@@ -1,20 +1,5 @@
 // ── Callable signature help + named-argument completion ──────────────────────
 
-fn signature_from_resolved_entry(
-    name: &str,
-    entry: &FunctionEntry,
-    origin: Option<String>,
-) -> CallableSignature {
-    signature_from_entry(name, entry, "", None, origin)
-}
-
-fn signature_from_semantic_callable(
-    callable: spar::SemanticCallable,
-    origin: Option<String>,
-) -> CallableSignature {
-    spar::intel::signature::from_semantic(callable, origin.map(|o| format!("Defined in {o}"))).into()
-}
-
 /// What `spar::intel::signature` asks the workspace index about.
 struct IndexHooks<'a> {
     index: &'a WorkspaceIndex,
