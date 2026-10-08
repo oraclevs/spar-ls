@@ -3075,30 +3075,71 @@ fn import_completion_output_matches_recorded_pre_refactor_values() {
     // The word under the cursor counts as already listed.
     assert_eq!(dump("import { User| } from \"lib.spar\";"), parity_without_user());
 
-    // The stdlib lives inside the spar checkout; drop the checkout prefix.
-    let package = dump("import pkg { | } from \"std/fs\";")
-        .into_iter()
-        .map(|line| match (line.find("file://"), line.find("/spar/stdlib")) {
-            (Some(from), Some(to)) => format!("{}file://{}", &line[..from], &line[to..]),
-            _ => line,
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(package.len(), 15);
+    // Stdlib spans, paths and the exact export count move with the stdlib, so
+    // pin only labels, kinds and details of a few well-known names.
+    let package = dump("import pkg { | } from \"std/fs\";");
+    assert!(package.len() >= 10, "{}", package.len());
+    let field = |label: &str, index: usize| {
+        package
+            .iter()
+            .find(|line| line.split('|').next() == Some(label))
+            .map(|line| line.split('|').nth(index).unwrap().to_string())
+    };
+    assert_eq!(field("FileMetadata", 1).as_deref(), Some("Some(Struct)"));
+    assert_eq!(field("FileMetadata", 2).as_deref(), Some("Some(\"struct\")"));
+    assert_eq!(field("readText", 1).as_deref(), Some("Some(Function)"));
+    assert_eq!(field("readText", 2).as_deref(), Some("Some(\"readText(path: str) -> str\")"));
     assert_eq!(
-        package.iter().map(|line| line.split('|').next().unwrap()).collect::<Vec<_>>(),
-        vec![
-            "FileMetadata", "appendText", "copy", "createDir", "exists", "isDir", "isFile",
-            "metadata", "move", "readBytes", "readText", "removeDir", "removeFile",
-            "writeBytes", "writeText",
-        ]
+        field("createDir", 2).as_deref(),
+        Some("Some(\"createDir(path: str, recursive: bool) -> void\")")
     );
-    for expected in [
-        "FileMetadata|Some(Struct)|Some(\"struct\")|None|Some(\"FileMetadata\")|(Some(\"file:///spar/stdlib/src/fs.spar#struct:FileMetadata:7:13\"), Some(\"std/fs\"))",
-        "readText|Some(Function)|Some(\"readText(path: str) -> str\")|None|Some(\"readText\")|(Some(\"file:///spar/stdlib/src/fs.spar#function:readText:111:119\"), Some(\"std/fs\"))",
-        "createDir|Some(Function)|Some(\"createDir(path: str, recursive: bool) -> void\")|None|Some(\"createDir\")|(Some(\"file:///spar/stdlib/src/fs.spar#function:createDir:950:959\"), Some(\"std/fs\"))",
-    ] {
-        assert!(package.iter().any(|line| line == expected), "missing {expected}");
+}
+
+#[test]
+fn import_completion_for_failing_library_lists_names_without_details() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        temp.path().join("lib.spar"),
+        concat!(
+            "export var transform: fn(value: int) -> int = |value: int| value + 1;\n",
+            "function broken() -> int { return \"no\"; };\n",
+        ),
+    )
+    .unwrap();
+    let lines = import_parity_dump("import { | } from \"lib.spar\";", temp.path());
+    let broken = lines.iter().find(|l| l.starts_with("broken|")).expect("broken listed");
+    assert!(broken.contains("Some(Function)"), "{broken}");
+    assert!(broken.contains("#function:broken:"), "declaration span used: {broken}");
+    let transform = lines.iter().find(|l| l.starts_with("transform|")).expect("transform listed");
+    assert!(transform.contains("Some(Function)"), "{transform}");
+    assert!(transform.contains("#callable:transform:"), "{transform}");
+}
+
+#[test]
+fn import_adapter_derives_path_and_package_from_the_cursor() {
+    match context_from_marked("import pkg { | } from \"std/fs\";") {
+        EditorContext::SelectiveImport { package, path, .. } => {
+            assert!(package);
+            assert_eq!(path.as_deref(), Some("std/fs"));
+        }
+        other => panic!("{other:?}"),
     }
+    match context_from_marked("import pkg { | ") {
+        EditorContext::SelectiveImport { package, path, .. } => {
+            assert!(package);
+            assert_eq!(path, None);
+        }
+        other => panic!("{other:?}"),
+    }
+    match context_from_marked("import { | } from lib;") {
+        EditorContext::SelectiveImport { package, path, .. } => {
+            assert!(!package);
+            assert_eq!(path.as_deref(), Some("lib"));
+        }
+        other => panic!("{other:?}"),
+    }
+    // Unknown words between `import` and `{` offer no identifiers.
+    assert_eq!(context_from_marked("import foo { | }"), EditorContext::Expression);
 }
 
 #[test]

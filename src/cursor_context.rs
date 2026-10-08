@@ -180,20 +180,6 @@ fn statement_bounds(source: &str, offset: usize) -> (usize, usize) {
     (start, end)
 }
 
-fn quoted_import_path(stmt: &str) -> Option<String> {
-    let from_at = stmt.find("from\"")
-        .or_else(|| stmt.find("from \""))
-        .or_else(|| stmt.find("from\n\""));
-    let quote_start = if let Some(from_at) = from_at {
-        stmt[from_at..].find('"').map(|rel| from_at + rel)?
-    } else {
-        stmt.find('"')?
-    };
-    let rest = &stmt[quote_start + 1..];
-    let quote_end = rest.find('"')?;
-    Some(rest[..quote_end].to_string())
-}
-
 fn import_context(source: &str, offset: usize) -> Option<EditorContext> {
     let (start, end) = statement_bounds(source, offset);
     let stmt = source.get(start..end)?;
@@ -226,43 +212,33 @@ fn import_context(source: &str, offset: usize) -> Option<EditorContext> {
         }
     }
 
-    let open = stmt.find('{')?;
-    if local < open + 1 {
-        return Some(EditorContext::Expression);
-    }
-    let close = stmt[open + 1..].find('}').map(|rel| open + 1 + rel);
-    if close.is_some_and(|close| local > close) {
-        return Some(EditorContext::Expression);
-    }
-
-    // Past the `{` and before any `}`: the shared module owns the rest.
+    stmt.find('{')?;
+    // Past the `{` and before any `}` the shared module owns the analysis.
+    // Everywhere else in an import statement (before `{`, after `}`, odd
+    // `import foo {` shapes) there are no identifier completions.
     let Some(cursor) = spar::intel::import_context(source, offset) else {
         return Some(EditorContext::Expression);
     };
-    // The editor treated every comma segment as listed, including the one
-    // under the cursor (`a as |` must not offer `a`, nor the typed word).
+    // The editor treats every comma segment as listed, including the one
+    // under the cursor: the typed word, and the name before `as` in `a as |`.
     let mut already = cursor.already;
     if !cursor.typed.is_empty() {
-        already.insert(cursor.typed.clone());
+        already.insert(cursor.typed);
     }
-    let body_end = close.unwrap_or(stmt.len());
-    let body = &stmt[open + 1..body_end];
-    let cursor_in_body = local - (open + 1);
-    let mut seg_start = 0usize;
-    for part in body.split(',') {
-        let seg_end = seg_start + part.len();
-        if cursor_in_body >= seg_start && cursor_in_body <= seg_end {
-            if let Some(name) = part.split_whitespace().next() {
-                already.insert(name.to_string());
-            }
+    if let Some(current) = cursor.current {
+        already.insert(current);
+    }
+    let path = match cursor.target {
+        spar::intel::ImportTarget::File(path) | spar::intel::ImportTarget::Package(path) => {
+            Some(path)
         }
-        seg_start = seg_end + 1;
-    }
+        spar::intel::ImportTarget::Missing => None,
+    };
 
     Some(EditorContext::SelectiveImport {
         type_only: cursor.type_only,
-        package,
-        path: quoted_import_path(stmt),
+        package: cursor.package,
+        path,
         already,
         close_at: cursor.close_at,
     })

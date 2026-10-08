@@ -12,6 +12,8 @@ fn completion_data(symbol_id: String, origin: &str) -> serde_json::Value {
     })
 }
 
+const IMPORT_EXPORTS_BUDGET: std::time::Duration = std::time::Duration::from_secs(3);
+
 fn selective_import_completion_items(
     base_dir: &std::path::Path,
     path: &str,
@@ -24,17 +26,29 @@ fn selective_import_completion_items(
     } else {
         spar::intel::ImportTarget::File(path.to_string())
     };
-    let exports = spar::intel::exports_of(&target, base_dir, type_only, already).ok()?;
+    // The language server can afford more than the shell prompt's budget, and
+    // a timeout must not look like "this module has no exports".
+    let exports = match spar::intel::exports_of_with_budget(
+        &target,
+        base_dir,
+        type_only,
+        already,
+        IMPORT_EXPORTS_BUDGET,
+    ) {
+        Ok(exports) => exports,
+        Err(error) => {
+            eprintln!("spar-ls: import completion for `{path}` failed: {error}");
+            return None;
+        }
+    };
     let mut items = Vec::with_capacity(exports.len());
     for export in exports {
         let uri = Url::from_file_path(&export.file).ok()?;
-        // `ExportKind::Function` covers both `function` declarations (detail is
-        // a `name(...)` signature) and function-typed `export var`s (detail is
-        // the `fn(...)` type), which the index files as callables.
+        // A library that fails to compile still lists its names, with
+        // `detail: None` and the declaration span; function-typed `export var`s
+        // are `Callable` only when the checker could type them.
         let (indexed_kind, kind) = match export.kind {
-            spar::intel::ExportKind::Function
-                if export.detail.as_deref().is_some_and(|d| d.starts_with("fn(")) =>
-            {
+            spar::intel::ExportKind::Callable => {
                 (IndexedSymbolKind::Callable, CompletionItemKind::FUNCTION)
             }
             spar::intel::ExportKind::Function => {
