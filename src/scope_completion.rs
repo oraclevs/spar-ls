@@ -46,7 +46,6 @@ fn scope_type_text(token: &spar::token::Token) -> Option<String> {
         Token::TypeInt => Some("int".into()),
         Token::TypeFloat => Some("float".into()),
         Token::TypeBool => Some("bool".into()),
-        Token::TypeShell => Some("shell".into()),
         Token::Ident(name) => Some(name.clone()),
         _ => None,
     }

@@ -2341,7 +2341,7 @@ mod tests {
         assert_eq!(format_spar_type(&SparType::Str), "str");
         assert_eq!(format_spar_type(&SparType::Bool), "bool");
         assert_eq!(format_spar_type(&SparType::InlineRecord), "Record");
-        assert_eq!(format_spar_type(&SparType::Shell), "shell");
+        assert_eq!(format_spar_type(&SparType::Shell), "ShellPlan");
         assert_eq!(
             format_spar_type(&SparType::List(Box::new(SparType::Int))),
             "List<int>"
