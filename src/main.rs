@@ -16,6 +16,7 @@ use spar::intel::chain::{
 };
 #[cfg(test)]
 use spar::intel::chain::parse_type_tokens;
+use spar::intel::repair::{blank_statement_around, repair_source};
 use spar::lexer::Lexer;
 use spar::loader::ImportLoader;
 use spar::parser::Parser;
@@ -138,25 +139,7 @@ fn resolve_shape_for_path(symbols: &SymbolTable, path: &[String]) -> Option<Vec<
     spar::typechecker::TypeChecker::fields_for_type(&owner, symbols).map(|(_, fields)| fields)
 }
 
-fn format_type_field_shape(shape: &spar::ast::TypeFieldShape) -> String {
-    match shape {
-        spar::ast::TypeFieldShape::Primitive(ty) => format_spar_type(ty),
-        spar::ast::TypeFieldShape::InlineRecord(_) => "Record".to_string(),
-        // A Named shape's own type name is more useful than a bare
-        // "struct" — e.g. "PostgresType" tells the reader where to look.
-        spar::ast::TypeFieldShape::Named(name) => spar::naming::demangle(name),
-        spar::ast::TypeFieldShape::TypeParameter(name) => name.clone(),
-        spar::ast::TypeFieldShape::Applied { name, arguments } => format!(
-            "{}<{}>",
-            name,
-            arguments
-                .iter()
-                .map(format_spar_type)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-    }
-}
+use spar::intel::member::format_type_field_shape;
 
 /// The display string for a field whose `FieldEntry.ty` is `None` —
 /// resolves the real type from the binding chain. Falls back to

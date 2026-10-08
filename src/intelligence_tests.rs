@@ -3178,3 +3178,53 @@ fn import_context_adapter_keeps_editor_semantics() {
     assert_eq!(context_from_marked("import |{ a } from \"lib.spar\";"), EditorContext::Expression);
     assert_eq!(context_from_marked("import { a } fr|om \"lib.spar\";"), EditorContext::Expression);
 }
+
+#[test]
+fn intel_items_map_to_the_exact_completion_item_shape() {
+    use spar::intel::{IntelItem, IntelKind};
+    let item = |label: &str, kind, detail: Option<&str>, insert: &str, sort: Option<&str>| IntelItem {
+        label: label.into(),
+        kind,
+        detail: detail.map(Into::into),
+        insert_text: insert.into(),
+        doc: None,
+        sort_text: sort.map(Into::into),
+    };
+    // A field: no insert override, no format.
+    let field = completion_item_from_intel(item("name", IntelKind::Field, Some("str"), "", Some("000")));
+    assert_eq!(
+        (field.label.as_str(), field.kind, field.detail.as_deref(), field.insert_text.as_deref(), field.insert_text_format, field.sort_text.as_deref()),
+        ("name", Some(CompletionItemKind::FIELD), Some("str"), None, None, Some("000"))
+    );
+    // A builtin method: plain-text insert.
+    let method = completion_item_from_intel(item(
+        "append",
+        IntelKind::Method,
+        Some("append(value: int) -> void"),
+        "append",
+        Some("1_001_append"),
+    ));
+    assert_eq!(
+        (method.kind, method.detail.as_deref(), method.insert_text.as_deref(), method.insert_text_format, method.sort_text.as_deref()),
+        (Some(CompletionItemKind::METHOD), Some("append(value: int) -> void"), Some("append"), Some(InsertTextFormat::PLAIN_TEXT), Some("1_001_append"))
+    );
+    // An enum member: label only.
+    let member = completion_item_from_intel(item("Red", IntelKind::EnumMember, None, "", None));
+    assert_eq!(
+        (member.kind, member.detail, member.insert_text, member.insert_text_format, member.sort_text),
+        (Some(CompletionItemKind::ENUM_MEMBER), None, None, None, None)
+    );
+    // A Record's bridge method comes from the builtin method table.
+    let uri = Url::parse("file:///workspace/main.spar").unwrap();
+    let source = "fn main() -> int {\n    var r: Record = {};\n    var x = r.;\n    return 0;\n};\n";
+    let offset = source.find("r.;").unwrap() + 2;
+    let state = SparLanguageServer::analyze(source, std::path::Path::new("/workspace"));
+    let index = WorkspaceIndex::default();
+    let items = typed_member_items_with_types(&state, offset, state.effective_symbols().expect("symbols"), &index, &uri)
+        .expect("record members");
+    let as_str = items.iter().find(|i| i.label == "asStr").expect("asStr");
+    assert_eq!(
+        (as_str.kind, as_str.detail.as_deref(), as_str.insert_text.as_deref(), as_str.insert_text_format, as_str.sort_text.as_deref()),
+        (Some(CompletionItemKind::METHOD), Some("asStr() -> str"), Some("asStr"), Some(InsertTextFormat::PLAIN_TEXT), Some("1_000_asStr"))
+    );
+}
