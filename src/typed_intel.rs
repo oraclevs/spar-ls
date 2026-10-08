@@ -26,44 +26,12 @@ fn typed_map_for(state: &DocumentState) -> spar::typechecker::TypeMap {
 }
 
 fn typed_map_of(ast: &Program, symbols: &SymbolTable, len: usize) -> spar::typechecker::TypeMap {
-    let (_, mut map) = spar::typechecker::TypeChecker::check_with_type_map(ast, symbols);
-    map.expressions.retain(|s| s.end <= len && s.start < s.end);
-    map.receivers.retain(|s| s.end <= len);
-    map
+    spar::intel::member::typed_map_of(ast, symbols, len)
 }
 
 /// Receiver type of the member access whose `.` is at byte `dot`.
 fn receiver_type_at_dot(source: &str, map: &spar::typechecker::TypeMap, dot: usize) -> Option<SparType> {
-    if source.as_bytes().get(dot) != Some(&b'.') {
-        return None;
-    }
-    map.receivers.iter().rev().find(|r| r.start == dot).map(|r| r.ty.clone())
-}
-
-/// While the user is typing `recv.` the file usually does not parse. Insert a placeholder member
-/// (and the closers the surrounding text needs) so the checker can type the receiver anyway.
-fn receiver_type_for_incomplete(state: &DocumentState, symbols: &SymbolTable, dot: usize) -> Option<SparType> {
-    let source = &state.source;
-    if source.as_bytes().get(dot) != Some(&b'.') {
-        return None;
-    }
-    let after = dot + 1;
-    // Drop a partially typed member name.
-    let mut member_end = after;
-    let bytes = source.as_bytes();
-    while member_end < bytes.len() && (bytes[member_end].is_ascii_alphanumeric() || bytes[member_end] == b'_') {
-        member_end += 1;
-    }
-    for suffix in ["", ";", ")", ");", "]", "];", "}", "};"] {
-        let candidate = format!("{}.__member{}{}", &source[..dot], suffix, &source[member_end..]);
-        let Ok(tokens) = spar::Lexer::new(&candidate).tokenize() else { continue };
-        let Ok(program) = spar::Parser::new(tokens).parse() else { continue };
-        let map = typed_map_of(&program, symbols, candidate.len());
-        if let Some(ty) = receiver_type_at_dot(&candidate, &map, dot) {
-            return Some(ty);
-        }
-    }
-    None
+    spar::intel::member::receiver_type_at_dot(source, map, dot)
 }
 
 fn word_bounds(source: &str, offset: usize) -> Option<(usize, usize)> {
@@ -251,41 +219,6 @@ fn inferred_binding_type(source: &str, map: &spar::typechecker::TypeMap, decl_en
         .map(|s| s.ty.clone())
 }
 
-/// Fields and methods of `ty`, the same list `typed_member_items_indexed` builds for variables.
-fn member_items_for_type(symbols: &SymbolTable, index: &WorkspaceIndex, uri: &Url, ty: &SparType) -> Vec<CompletionItem> {
-    let fields = type_field_completion_items(symbols, ty);
-    let mut methods = owner_name_for_type(ty)
-        .map(|owner| indexed_method_completion_items(index, uri, owner, false))
-        .unwrap_or_default();
-    for item in builtin_method_completion_items(symbols, ty) {
-        if !methods.iter().any(|existing| existing.label == item.label) {
-            methods.push(item);
-        }
-    }
-    let mut items = merge_member_items(fields, methods);
-    if matches!(ty, SparType::InlineRecord | SparType::Any) {
-        for (name, doc) in [
-            ("asStr", "Read as str"),
-            ("asInt", "Read as int"),
-            ("asFloat", "Read as float"),
-            ("asBool", "Read as bool"),
-            ("asList", "Read as a list of dynamic values"),
-            ("typeName", "Runtime type name"),
-        ] {
-            if !items.iter().any(|i| i.label == name) {
-                items.push(CompletionItem {
-                    label: name.into(),
-                    kind: Some(CompletionItemKind::METHOD),
-                    detail: Some(doc.into()),
-                    sort_text: Some(format!("1_000_{name}")),
-                    ..Default::default()
-                });
-            }
-        }
-    }
-    items
-}
-
 /// `typed_member_items_indexed`, falling back to the checker's inferred receiver type when the
 /// text-based chain walk cannot resolve it (closure parameters, call results, loop variables...).
 fn typed_member_items_with_types(
@@ -295,27 +228,9 @@ fn typed_member_items_with_types(
     index: &WorkspaceIndex,
     uri: &Url,
 ) -> Option<Vec<CompletionItem>> {
-    let primary = typed_member_items_indexed(&state.source, offset, symbols, index, uri);
-    if matches!(&primary, Some(items) if !items.is_empty()) {
-        return primary;
-    }
-    // The `.` before the (possibly partial) member name; the receiver may be any expression,
-    // including a call result, which the text-based chain walk cannot describe.
-    let bytes = state.source.as_bytes();
-    let mut cursor = offset.min(bytes.len());
-    while cursor > 0 && (bytes[cursor - 1].is_ascii_alphanumeric() || bytes[cursor - 1] == b'_') {
-        cursor -= 1;
-    }
-    if cursor == 0 || bytes[cursor - 1] != b'.' || (cursor > 1 && bytes[cursor - 2] == b'.') {
-        return primary;
-    }
-    let dot = cursor - 1;
-    let ty = receiver_type_at_dot(&state.source, &typed_map_for(state), dot)
-        .or_else(|| receiver_type_for_incomplete(state, symbols, dot))?;
-    let items = member_items_for_type(symbols, index, uri, &ty);
-    if items.is_empty() {
-        primary
-    } else {
-        Some(items)
-    }
+    let ast = || effective_ast(state);
+    let extra = |owner: &str, is_static: bool| indexed_method_items(index, uri, owner, is_static);
+    let env = spar::intel::member::MemberEnv { symbols, ast: &ast, extra_methods: &extra };
+    spar::intel::member::typed_members(&state.source, offset, &env)
+        .map(|items| items.into_iter().map(completion_item_from_intel).collect())
 }

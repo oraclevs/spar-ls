@@ -11,6 +11,11 @@ use diagnostics::spar_error_to_diagnostic;
 use spar::ast::{FuncStmt, Program, SparType, TopLevelItem};
 use spar::evaluator::EvalResult;
 use spar::formatter::{format_program, format_source, FormatConfig};
+use spar::intel::chain::{
+    local_names_at, parse_chain_tokens, type_of_chain, Chain, ChainStep, ScopeName, ScopeNameKind,
+};
+#[cfg(test)]
+use spar::intel::chain::parse_type_tokens;
 use spar::lexer::Lexer;
 use spar::loader::ImportLoader;
 use spar::parser::Parser;
