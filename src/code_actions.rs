@@ -10,29 +10,16 @@ struct AutoImportCandidate {
 }
 
 fn relative_import_path(from_file: &std::path::Path, to_file: &std::path::Path) -> Option<String> {
-    let from = from_file.parent()?;
-    let from_components = from.components().collect::<Vec<_>>();
-    let to_components = to_file.components().collect::<Vec<_>>();
-    let mut common = 0usize;
-    while common < from_components.len()
-        && common < to_components.len()
-        && from_components[common] == to_components[common]
-    {
-        common += 1;
+    let base = from_file.parent()?.canonicalize().ok()?;
+    let target = to_file.canonicalize().ok()?;
+    let mut relative = target.strip_prefix(base).ok()?.to_path_buf();
+    if relative.extension().and_then(|ext| ext.to_str()) != Some("spar") { return None; }
+    relative.set_extension("");
+    let segments = relative.components().map(|part| part.as_os_str().to_str()).collect::<Option<Vec<_>>>()?;
+    if segments.iter().any(|part| part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')) {
+        return None;
     }
-    let mut path = PathBuf::new();
-    for _ in common..from_components.len() {
-        path.push("..");
-    }
-    for component in &to_components[common..] {
-        path.push(component.as_os_str());
-    }
-    let rendered = path.to_string_lossy().replace('\\', "/");
-    if rendered.starts_with("../") || rendered == ".." {
-        Some(rendered)
-    } else {
-        Some(format!("./{rendered}"))
-    }
+    Some(segments.join("/"))
 }
 
 
@@ -119,7 +106,7 @@ fn insertion_header_offset(source: &str) -> usize {
     let mut offset = 0usize;
     for line in source.split_inclusive('\n') {
         let trimmed = line.trim_start();
-        if trimmed.starts_with("#!") || trimmed.starts_with("@LoadEnv") || trimmed.is_empty() {
+        if trimmed.starts_with("#!") || trimmed.is_empty() {
             offset += line.len();
         } else {
             break;
@@ -139,14 +126,10 @@ fn build_import_workspace_edit(source: &str, uri: &Url, candidate: &AutoImportCa
         for item in &program.items {
             let TopLevelItem::Import(import) = item else { continue; };
             if import.path != candidate.import_path || import.package != candidate.package { continue; }
-            let compatible = matches!(
-                (&import.kind, candidate.type_only),
-                (spar::ast::ImportKind::Selective(_), false)
-                    | (spar::ast::ImportKind::TypeSelective(_), true)
-            );
+            let compatible = matches!(import.kind, spar::ast::ImportKind::Selective(_));
             if !compatible { continue; }
             let items = match &import.kind {
-                spar::ast::ImportKind::Selective(items) | spar::ast::ImportKind::TypeSelective(items) => items,
+                spar::ast::ImportKind::Selective(items) => items,
                 _ => continue,
             };
             if items.iter().any(|item| item.name == candidate.name || item.alias.as_deref() == Some(candidate.name.as_str())) {
@@ -179,9 +162,9 @@ fn build_import_workspace_edit(source: &str, uri: &Url, candidate: &AutoImportCa
             }
         }
     }
-    let pkg = if candidate.package { " pkg" } else { "" };
-    let ty = if candidate.type_only { " type" } else { "" };
-    let mut line = format!("import{pkg}{ty} {{ {} }} from \"{}\";\n", candidate.name, candidate.import_path);
+    let scope = if candidate.package { "pkg" } else { "mod" };
+    let path = candidate.import_path.replace('/', "::");
+    let mut line = format!("use {scope} {path}::{};\n", candidate.name);
     if insert_at > 0 && !source[..insert_at].ends_with('\n') {
         line.insert(0, '\n');
     }

@@ -11,13 +11,19 @@ use diagnostics::spar_error_to_diagnostic;
 use spar::ast::{FuncStmt, Program, SparType, TopLevelItem};
 use spar::evaluator::EvalResult;
 use spar::formatter::{format_program, format_source, FormatConfig};
+use spar::intel::chain::{
+    local_names_at, parse_chain_tokens, type_of_chain, Chain, ScopeName, ScopeNameKind,
+};
+#[cfg(test)]
+use spar::intel::chain::parse_type_tokens;
+use spar::intel::repair::{blank_statement_around, repair_source};
 use spar::lexer::Lexer;
 use spar::loader::ImportLoader;
 use spar::parser::Parser;
 #[cfg(test)]
 use spar::resolver::Resolver;
 use spar::resolver::{
-    EnumEntry, FunctionEntry, FunctionGroupEntry, GlobalEntry, SectionEntry, SymbolTable, TypeEntry,
+    EnumEntry, FunctionEntry, FunctionGroupEntry, GlobalEntry, StructEntry, SymbolTable, TypeEntry,
 };
 use spar::typechecker::TypeChecker;
 use spar::{Compilation, CompileOptions, Compiler, Span, SparError};
@@ -103,105 +109,41 @@ fn print_cli_help() {
 // ── Type display helper ───────────────────────────────────────────────────────
 
 fn format_spar_type(ty: &SparType) -> String {
-    match ty {
-        SparType::Str => "str".to_string(),
-        SparType::Int => "int".to_string(),
-        SparType::Float => "float".to_string(),
-        SparType::Bool => "bool".to_string(),
-        SparType::List(inner) => format!("List<{}>", format_spar_type(inner)),
-        SparType::Section => "section".to_string(),
-        SparType::Void => "void".to_string(),
-        SparType::Shell => "shell".to_string(),
-        SparType::Error => "error".to_string(),
-        SparType::Named(name) => name.clone(),
-        SparType::TypeParameter(name) => name.clone(),
-        SparType::Applied { name, arguments } => format!(
-            "{}<{}>",
-            name,
-            arguments
-                .iter()
-                .map(format_spar_type)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-        SparType::Function {
-            params,
-            return_type,
-        } => format!(
-            "fn({}) -> {}",
-            params
-                .iter()
-                .map(format_spar_type)
-                .collect::<Vec<_>>()
-                .join(", "),
-            format_spar_type(return_type)
-        ),
-    }
+    spar::typechecker::display_type(ty)
+}
+
+/// True for a name the compiler generated itself, never one the user could
+/// have typed. `loader_scope::isolate` mangles every declaration a selective
+/// import (`import pkg { a, b } from "...";`) doesn't explicitly name to
+/// `sparModule<hash>Name` (or `SparModule<hash>Name` for an uppercase-led
+/// name) before splicing it into the importing file's own program — but a
+/// *private helper the requested item's body calls* still has to travel
+/// along with it for typechecking/evaluation to work, so it lands as a real
+/// entry in `SymbolTable.functions`/`.structs`/`.enums` for that file, under
+/// its mangled name, even though it never appears anywhere in the user's own
+/// source. Any hover/completion/go-to-definition surface that enumerates
+/// those maps (rather than looking up one already-known name) must skip
+/// these — otherwise the compiler's internal plumbing leaks into the editor
+/// as a stray, hex-suffixed suggestion the user never wrote and can't use.
+fn is_internal_dependency_name(name: &str) -> bool {
+    name.starts_with("sparModule") || name.starts_with("SparModule")
 }
 
 // ── Inferred-type resolution ────────────────────────────────────────────────
-//
-// A field under a `-> TypeName` binding can omit its own type — that's not
-// a gap in what's known, just in what's written. The real type always
-// traces back through the binding chain, so hover/completion should show
-// it directly instead of a vague "inferred" placeholder.
-
-/// Walk from `path`'s top-level section's own `-> Type` binding down
-/// through nested `TypeFieldShape::Section`/`Named` entries matching each
-/// remaining path segment, to find the `TypeField` shape governing
-/// whatever's declared at `path`. `None` if nothing in the chain is
-/// type-bound (an unbound section's fields are always explicitly typed,
-/// so this only matters for the `ty: None` case in the first place).
-fn resolve_shape_for_path(
-    symbols: &SymbolTable,
-    path: &[String],
-) -> Option<Vec<spar::ast::TypeField>> {
-    let top = symbols.sections.get(&vec![path.first()?.clone()])?;
-    let type_name = top.type_binding.as_ref()?;
-    let type_name = match type_name {
-        SparType::Named(name) => name,
-        SparType::Applied { name, .. } => name,
-        _ => return None,
-    };
-    let mut fields = symbols.types.get(type_name)?.fields.clone();
-    for seg in &path[1..] {
-        let tf = fields.iter().find(|f| &f.name == seg)?;
-        fields = match &tf.shape {
-            spar::ast::TypeFieldShape::Section(nested) => nested.clone(),
-            spar::ast::TypeFieldShape::Named(other) => symbols.types.get(other)?.fields.clone(),
-            spar::ast::TypeFieldShape::TypeParameter(_) => return None,
-            spar::ast::TypeFieldShape::Applied { name, .. } => {
-                symbols.types.get(name)?.fields.clone()
-            }
-            spar::ast::TypeFieldShape::Primitive(_) => return None,
-        };
+/// Resolve nested fields through the same substituted struct metadata as constructors.
+fn resolve_shape_for_path(symbols: &SymbolTable, path: &[String]) -> Option<Vec<spar::ast::TypeField>> {
+    let mut owner = SparType::Named(path.first()?.clone());
+    for field in &path[1..] {
+        owner = spar::typechecker::TypeChecker::field_type(&owner, field, symbols)?;
     }
-    Some(fields)
+    spar::typechecker::TypeChecker::fields_for_type(&owner, symbols).map(|(_, fields)| fields)
 }
 
-fn format_type_field_shape(shape: &spar::ast::TypeFieldShape) -> String {
-    match shape {
-        spar::ast::TypeFieldShape::Primitive(ty) => format_spar_type(ty),
-        spar::ast::TypeFieldShape::Section(_) => "section".to_string(),
-        // A Named shape's own type name is more useful than a bare
-        // "section" — e.g. "PostgresType" tells the reader where to look.
-        spar::ast::TypeFieldShape::Named(name) => name.clone(),
-        spar::ast::TypeFieldShape::TypeParameter(name) => name.clone(),
-        spar::ast::TypeFieldShape::Applied { name, arguments } => format!(
-            "{}<{}>",
-            name,
-            arguments
-                .iter()
-                .map(format_spar_type)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-    }
-}
+use spar::intel::member::format_type_field_shape;
 
 /// The display string for a field whose `FieldEntry.ty` is `None` —
 /// resolves the real type from the binding chain. Falls back to
-/// "section" only if nothing in the chain can be traced (shouldn't
+/// "struct" only if nothing in the chain can be traced (shouldn't
 /// normally happen for valid code, since `ty: None` only parses under a
 /// binding in the first place).
 fn resolve_field_type_display(symbols: &SymbolTable, path: &[String], field_name: &str) -> String {
@@ -212,7 +154,7 @@ fn resolve_field_type_display(symbols: &SymbolTable, path: &[String], field_name
                 .find(|f| f.name == field_name)
                 .map(|tf| format_type_field_shape(&tf.shape))
         })
-        .unwrap_or_else(|| "section".to_string())
+        .unwrap_or_else(|| "Record".to_string())
 }
 
 // ── Text utilities ────────────────────────────────────────────────────────────
@@ -458,6 +400,7 @@ include!("shell_semantic.rs");
 include!("decoder_intelligence.rs");
 include!("scope_completion.rs");
 include!("member_completion.rs");
+include!("typed_intel.rs");
 // ── Import hover / completion helpers ────────────────────────────────────────
 
 fn format_import_hover(alias: &str, sym: &SymbolTable) -> String {
@@ -471,18 +414,18 @@ fn format_import_hover(alias: &str, sym: &SymbolTable) -> String {
                 .collect::<Vec<_>>()
                 .join(", ");
             lines.push(format!(
-                "function {}({}) -> {}",
+                "fn {}({}) -> {}",
                 name,
                 params,
                 format_spar_type(&entry.ret)
             ));
         }
     }
-    for (path, section) in &sym.sections {
-        if section.exported && !section.private {
-            let field_names: Vec<_> = section.fields.keys().cloned().collect();
+    for (path, struct_entry) in &sym.structs {
+        if struct_entry.exported && !struct_entry.private {
+            let field_names: Vec<_> = struct_entry.fields.keys().cloned().collect();
             lines.push(format!(
-                "[{}] {{ {} }}",
+                "struct {} {{ {} }}",
                 path.join("."),
                 field_names.join(", ")
             ));
@@ -501,14 +444,14 @@ fn format_import_hover(alias: &str, sym: &SymbolTable) -> String {
 
 fn import_completion_items(sym: &SymbolTable) -> Vec<CompletionItem> {
     let mut items: Vec<CompletionItem> = vec![];
-    for (path, section) in &sym.sections {
-        if section.exported && !section.private {
+    for (path, struct_entry) in &sym.structs {
+        if struct_entry.exported && !struct_entry.private {
             if let Some(name) = path.first() {
-                let fields: Vec<_> = section.fields.keys().cloned().collect();
+                let fields: Vec<_> = struct_entry.fields.keys().cloned().collect();
                 items.push(CompletionItem {
                     label: name.clone(),
                     kind: Some(CompletionItemKind::MODULE),
-                    detail: Some(format!("section ({})", fields.join(", "))),
+                    detail: Some(format!("struct ({})", fields.join(", "))),
                     ..Default::default()
                 });
             }
@@ -972,769 +915,19 @@ impl LanguageServer for SparLanguageServer {
     }
 
     async fn hover(&self, params: HoverParams) -> Result<Option<Hover>> {
-        let uri = params.text_document_position_params.text_document.uri;
-        let pos = params.text_document_position_params.position;
-
-        let docs = self.documents.lock().await;
-        let state = match docs.get(&uri) {
-            Some(s) => s,
-            None => return Ok(None),
-        };
-        let decoder_offset = lsp_pos_to_byte_offset(&state.source, pos);
-        if let Some(value) =
-            attribute_intelligence::attribute_hover_at(&state.source, decoder_offset)
-        {
-            return Ok(Some(Hover {
-                contents: HoverContents::Markup(MarkupContent {
-                    kind: MarkupKind::Markdown,
-                    value,
-                }),
-                range: None,
-            }));
-        }
-        if let Some(value) = decoder_hover_at(&state.source, decoder_offset) {
-            return Ok(Some(Hover {
-                contents: HoverContents::Markup(MarkupContent {
-                    kind: MarkupKind::Markdown,
-                    value,
-                }),
-                range: None,
-            }));
-        }
-
-        let symbols = match state.effective_symbols() {
-            Some(s) => s,
-            None => return Ok(None),
-        };
-
-        let word = word_at_position(&state.source, pos);
-
-        if !word.is_empty() {
-            if let Some(program) = &state.ast {
-                let offset = lsp_pos_to_byte_offset(&state.source, pos);
-                if let Some(value) = task_hover_at_offset(program, &state.source, offset, &word) {
-                    return Ok(Some(Hover {
-                        contents: HoverContents::Markup(MarkupContent {
-                            kind: MarkupKind::Markdown,
-                            value,
-                        }),
-                        range: None,
-                    }));
-                }
-            }
-
-            if let Some(value) = local_binding_hover_at(state, pos) {
-                return Ok(Some(Hover {
-                    contents: HoverContents::Markup(MarkupContent {
-                        kind: MarkupKind::Markdown,
-                        value,
-                    }),
-                    range: None,
-                }));
-            }
-
-            let index = self.workspace_index.lock().await;
-            if let Some(value) = indexed_method_hover_at(&uri, state, pos, &index) {
-                return Ok(Some(Hover {
-                    contents: HoverContents::Markup(MarkupContent {
-                        kind: MarkupKind::Markdown,
-                        value,
-                    }),
-                    range: None,
-                }));
-            }
-        }
-
-        // Case 0: import alias hover
-        if !word.is_empty() {
-            let imp_sym = state.effective_import_symbols();
-            if let Some(imported_sym) = imp_sym.get(word.as_str()) {
-                let value = format_import_hover(&word, imported_sym);
-                return Ok(Some(Hover {
-                    contents: HoverContents::Markup(MarkupContent {
-                        kind: MarkupKind::Markdown,
-                        value,
-                    }),
-                    range: None,
-                }));
-            }
-        }
-
-        // Case 0b: word is a section/field inside an import path (e.g. hover on `Minor` in `base::Minor::port`)
-        if !word.is_empty() {
-            if let Some(prefix) = path_prefix_before_word(&state.source, pos) {
-                let imp_syms = state.effective_import_symbols();
-                if let Some(imported_sym) = imp_syms.get(&prefix[0]) {
-                    if prefix.len() == 1 {
-                        // hovering on section name: base::[Minor]
-                        let sec_path = vec![word.clone()];
-                        if let Some(section) = imported_sym.sections.get(&sec_path) {
-                            let value = format_hover_section(imported_sym, &sec_path, section);
-                            return Ok(Some(Hover {
-                                contents: HoverContents::Markup(MarkupContent {
-                                    kind: MarkupKind::Markdown,
-                                    value,
-                                }),
-                                range: None,
-                            }));
-                        }
-                        // hovering on exported var name: base::[namespace]
-                        if let Some(spar::resolver::GlobalEntry::Var { ty, .. }) =
-                            imported_sym.globals.get(&word)
-                        {
-                            let value = format!(
-                                "```spar\nexport var {}: {}\n```",
-                                word,
-                                format_spar_type(ty)
-                            );
-                            return Ok(Some(Hover {
-                                contents: HoverContents::Markup(MarkupContent {
-                                    kind: MarkupKind::Markdown,
-                                    value,
-                                }),
-                                range: None,
-                            }));
-                        }
-                        // hovering on function name: base::[main]
-                        if let Some(entry) = imported_sym.functions.get(&word) {
-                            if !entry.is_private {
-                                let params = entry
-                                    .params
-                                    .iter()
-                                    .map(|(n, t)| format!("{}: {}", n, format_spar_type(t)))
-                                    .collect::<Vec<_>>()
-                                    .join(", ");
-                                let value = format!(
-                                    "```spar\nfunction {}({}) -> {}\n```",
-                                    word,
-                                    params,
-                                    format_spar_type(&entry.ret)
-                                );
-                                return Ok(Some(Hover {
-                                    contents: HoverContents::Markup(MarkupContent {
-                                        kind: MarkupKind::Markdown,
-                                        value,
-                                    }),
-                                    range: None,
-                                }));
-                            }
-                        }
-                    } else {
-                        // hovering on field: base::SectionName::[fieldName]
-                        let sec_path = prefix[1..].to_vec();
-                        if let Some(section) = imported_sym.sections.get(&sec_path) {
-                            if let Some(field) = section.fields.get(&word) {
-                                let ty_str =
-                                    field.ty.as_ref().map(format_spar_type).unwrap_or_else(|| {
-                                        resolve_field_type_display(imported_sym, &sec_path, &word)
-                                    });
-                                let value = format!("```spar\n{}: {}\n```", word, ty_str);
-                                return Ok(Some(Hover {
-                                    contents: HoverContents::Markup(MarkupContent {
-                                        kind: MarkupKind::Markdown,
-                                        value,
-                                    }),
-                                    range: None,
-                                }));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Case 0c: word is a field in a same-file path like Server::rateLimit::[enabled]
-        if !word.is_empty() {
-            if let Some(prefix) = path_prefix_before_word(&state.source, pos) {
-                let imp_syms = state.effective_import_symbols();
-                if !imp_syms.contains_key(&prefix[0]) {
-                    let prefix_owned: Vec<String> = prefix.to_vec();
-                    if let Some(section) = symbols.sections.get(&prefix_owned) {
-                        if let Some(field) = section.fields.get(&word) {
-                            let ty_str =
-                                field.ty.as_ref().map(format_spar_type).unwrap_or_else(|| {
-                                    resolve_field_type_display(symbols, &prefix_owned, &word)
-                                });
-                            let value = format!(
-                                "```spar\n(field) {}: {} in `[{}]`\n```",
-                                word,
-                                ty_str,
-                                prefix_owned.join(".")
-                            );
-                            return Ok(Some(Hover {
-                                contents: HoverContents::Markup(MarkupContent {
-                                    kind: MarkupKind::Markdown,
-                                    value,
-                                }),
-                                range: None,
-                            }));
-                        }
-                    }
-                }
-            }
-        }
-
-        // Case 1: global variable hover
-        if !word.is_empty() {
-            if let Some(entry) = symbols.globals.get(&word) {
-                let value = format_hover_global(&word, entry);
-                return Ok(Some(Hover {
-                    contents: HoverContents::Markup(MarkupContent {
-                        kind: MarkupKind::Markdown,
-                        value,
-                    }),
-                    range: None,
-                }));
-            }
-        }
-
-        // Case 2: top-level section name (path == [word])
-        if !word.is_empty() {
-            let top_key = vec![word.clone()];
-            if let Some(section) = symbols.sections.get(&top_key) {
-                let value = format_hover_section(symbols, &top_key, section);
-                return Ok(Some(Hover {
-                    contents: HoverContents::Markup(MarkupContent {
-                        kind: MarkupKind::Markdown,
-                        value,
-                    }),
-                    range: None,
-                }));
-            }
-        }
-
-        // Case 3: nested section — word matches a non-first segment of any path
-        if !word.is_empty() {
-            for (path, section) in &symbols.sections {
-                if path.len() > 1 && path.last().map(|s| s.as_str()) == Some(word.as_str()) {
-                    let value = format_hover_section(symbols, path, section);
-                    return Ok(Some(Hover {
-                        contents: HoverContents::Markup(MarkupContent {
-                            kind: MarkupKind::Markdown,
-                            value,
-                        }),
-                        range: None,
-                    }));
-                }
-            }
-        }
-
-        // Case 4: section field — word matches a field name in the section the
-        // cursor is textually inside. Deliberately does NOT fall back to an
-        // ambiguous scan across every section sharing that field name here —
-        // more precise mechanisms (function/type/enum names, then type-checker
-        // expression inference) get a chance first; seeing the wrong section's
-        // field type is worse than briefly falling through. The ambiguous
-        // fallback still runs, as an actual last resort, right before `Ok(None)`.
-        if !word.is_empty() {
-            let offset = lsp_pos_to_byte_offset(&state.source, pos);
-            // Find the innermost section whose span contains the cursor.
-            let containing_path: Option<Vec<String>> = state.ast.as_ref().and_then(|prog| {
-                use spar::ast::TopLevelItem;
-                prog.items
-                    .iter()
-                    .filter_map(|item| {
-                        if let TopLevelItem::Section(sd) = item {
-                            if sd.span.start <= offset && offset <= sd.span.end {
-                                Some(sd.path.clone())
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    })
-                    .next_back() // innermost (last) enclosing section
-            });
-
-            let field_hover = containing_path.as_ref().and_then(|path| {
-                symbols
-                    .sections
-                    .get(path)
-                    .and_then(|sec| sec.fields.get(&word).map(|field| (path.clone(), field)))
-            });
-
-            if let Some((path, field)) = field_hover {
-                let ty_str = field
-                    .ty
-                    .as_ref()
-                    .map(format_spar_type)
-                    .unwrap_or_else(|| resolve_field_type_display(symbols, &path, &word));
-                let value = format!(
-                    "```spar\n(field) {}: {} in `[{}]`\n```",
-                    word,
-                    ty_str,
-                    path.join(".")
-                );
-                return Ok(Some(Hover {
-                    contents: HoverContents::Markup(MarkupContent {
-                        kind: MarkupKind::Markdown,
-                        value,
-                    }),
-                    range: None,
-                }));
-            }
-        }
-
-        // Case 5: user-defined function
-        if !word.is_empty() {
-            if let Some(entry) = symbols.functions.get(&word) {
-                let value = format_hover_function(&word, entry);
-                return Ok(Some(Hover {
-                    contents: HoverContents::Markup(MarkupContent {
-                        kind: MarkupKind::Markdown,
-                        value,
-                    }),
-                    range: None,
-                }));
-            }
-        }
-
-        // Case 5b/5c/5d: `type [Name] { ... }`, `enum Name { ... }` (bare or
-        // `Name::Variant`), and `functionGroup Name { ... }` (bare or
-        // `Name::member`) declarations/references.
-        if !word.is_empty() {
-            if let Some(value) = hover_type_enum_group(symbols, &state.source, pos, &word) {
-                return Ok(Some(Hover {
-                    contents: HoverContents::Markup(MarkupContent {
-                        kind: MarkupKind::Markdown,
-                        value,
-                    }),
-                    range: None,
-                }));
-            }
-        }
-
-        // Case 6: `if` keyword — report branch presence from AST
-        if word == "if" {
-            if let Some(ast) = &state.ast {
-                let offset = lsp_pos_to_byte_offset(&state.source, pos);
-                let has_else = find_if_at_offset(ast, offset).unwrap_or(false);
-                let desc = if has_else {
-                    "then + else branches"
-                } else {
-                    "then only (no else)"
-                };
-                let value = format!("```spar\nif/else — {}\n```", desc);
-                return Ok(Some(Hover {
-                    contents: HoverContents::Markup(MarkupContent {
-                        kind: MarkupKind::Markdown,
-                        value,
-                    }),
-                    range: None,
-                }));
-            }
-        }
-
-        // Case 7: `for` keyword — list comprehension
-        if word == "for" {
-            let value = "```spar\nfor x in list { expr } — list comprehension\n```".to_string();
-            return Ok(Some(Hover {
-                contents: HoverContents::Markup(MarkupContent {
-                    kind: MarkupKind::Markdown,
-                    value,
-                }),
-                range: None,
-            }));
-        }
-
-        // Case 8: any expression whose type the typechecker can infer.
-        if let Some(ast) = &state.ast {
-            let offset = lsp_pos_to_byte_offset(&state.source, pos);
-            if let Some(expr) = find_expression_at_offset(ast, offset) {
-                if let Some(ty) = TypeChecker::infer_expression(expr, symbols) {
-                    let value = format!("```spar\n(expression): {}\n```", format_spar_type(&ty));
-                    return Ok(Some(Hover {
-                        contents: HoverContents::Markup(MarkupContent {
-                            kind: MarkupKind::Markdown,
-                            value,
-                        }),
-                        range: None,
-                    }));
-                }
-            }
-        }
-
-        // Case 9: index expression — find `[...]` at cursor and return element type
-        if let Some(ast) = &state.ast {
-            let offset = lsp_pos_to_byte_offset(&state.source, pos);
-            if let Some(elem_ty) = find_index_elem_type_at_offset(ast, symbols, offset) {
-                let value = format!("```spar\n: {}\n```", format_spar_type(&elem_ty));
-                return Ok(Some(Hover {
-                    contents: HoverContents::Markup(MarkupContent {
-                        kind: MarkupKind::Markdown,
-                        value,
-                    }),
-                    range: None,
-                }));
-            }
-        }
-
-        // Case 10 (last resort): a field name matching some section, anywhere
-        // in the program, when nothing more precise recognized the cursor.
-        // Ambiguous when multiple sections share a field name — kept as the
-        // lowest-priority fallback rather than deleted outright, since a
-        // possibly-wrong section beats no hover at all.
-        if !word.is_empty() {
-            if let Some((path, field)) = symbols
-                .sections
-                .iter()
-                .find_map(|(path, sec)| sec.fields.get(&word).map(|field| (path.clone(), field)))
-            {
-                let ty_str = field
-                    .ty
-                    .as_ref()
-                    .map(format_spar_type)
-                    .unwrap_or_else(|| resolve_field_type_display(symbols, &path, &word));
-                let value = format!(
-                    "```spar\n(field) {}: {} in `[{}]`\n```",
-                    word,
-                    ty_str,
-                    path.join(".")
-                );
-                return Ok(Some(Hover {
-                    contents: HoverContents::Markup(MarkupContent {
-                        kind: MarkupKind::Markdown,
-                        value,
-                    }),
-                    range: None,
-                }));
-            }
-        }
-
-        Ok(None)
+        self.hover_raw(params).await.map(clean_lsp::hover)
     }
 
     async fn completion(&self, params: CompletionParams) -> Result<Option<CompletionResponse>> {
-        let uri = params.text_document_position.text_document.uri;
-        let pos = params.text_document_position.position;
-
-        let docs = self.documents.lock().await;
-        let state = match docs.get(&uri) {
-            Some(s) => s,
-            None => return Ok(Some(CompletionResponse::Array(keyword_items()))),
-        };
-
-        if is_cursor_in_block_comment(&state.source, pos) {
-            return Ok(None);
-        }
-
-        let offset = lsp_pos_to_byte_offset(&state.source, pos);
-        if let Some(items) =
-            attribute_intelligence::attribute_completion_items(&state.source, offset)
-        {
-            return Ok(Some(CompletionResponse::Array(items)));
-        }
-        if let Some(items) = decoder_completion_items(&state.source, offset) {
-            return Ok(Some(CompletionResponse::Array(items)));
-        }
-        if let Ok(path) = uri.to_file_path() {
-            if let Some(items) = package_metadata_completion_items(&path, &state.source, offset) {
-                return Ok(Some(CompletionResponse::Array(items)));
-            }
-        }
-
-        let context = editor_context(&state.source, state.ast.as_ref(), offset);
-
-        // `|>` is a typed expression boundary, so stage completion is narrower
-        // than ordinary expression completion: only callables whose first
-        // parameter accepts the piped value are offered. This path is text
-        // tolerant and therefore works while the stage itself is incomplete.
-        if !matches!(
-            context,
-            EditorContext::Suppressed
-                | EditorContext::ImportPath { .. }
-                | EditorContext::SelectiveImport { .. }
-        ) {
-            if let Some(symbols) = state.effective_symbols() {
-                let snippets = self.client_features.lock().await.completion_snippets;
-                if let Some(items) =
-                    structured_pipe_completion_items(&state.source, offset, symbols, snippets)
-                {
-                    return Ok(Some(CompletionResponse::Array(items)));
-                }
-            }
-        }
-
-        let structured_pipe_trigger = params.context.as_ref().is_some_and(|ctx| {
-            ctx.trigger_kind == CompletionTriggerKind::TRIGGER_CHARACTER
-                && ctx.trigger_character.as_deref() == Some(">")
-        });
-        if structured_pipe_trigger {
-            // `>` is registered only so `|>` can request completion. A plain
-            // comparison/generic closer should not pop the full expression list.
-            return Ok(None);
-        }
-
-        // Punctuation triggers ("(", ",", quote, "/") only help inside calls and
-        // imports; elsewhere they would pop a full list after every comma.
-        let punctuation_trigger = params.context.as_ref().is_some_and(|ctx| {
-            ctx.trigger_kind == CompletionTriggerKind::TRIGGER_CHARACTER
-                && matches!(
-                    ctx.trigger_character.as_deref(),
-                    Some("(" | "," | "\"" | "/")
-                )
-        });
-        if punctuation_trigger && matches!(context, EditorContext::Expression) {
-            return Ok(None);
-        }
-        // `receiver.` (also `receiver.par|`) is a member access wherever it appears,
-        // including inside call arguments: offer the receiver type's members only.
-        if !matches!(
-            context,
-            EditorContext::Suppressed
-                | EditorContext::ImportPath { .. }
-                | EditorContext::SelectiveImport { .. }
-        ) {
-            if let Some(symbols) = state.effective_symbols() {
-                let index = self.workspace_index.lock().await;
-                if let Some(items) =
-                    typed_member_items_indexed(&state.source, offset, symbols, &index, &uri)
-                {
-                    return Ok(Some(CompletionResponse::Array(items)));
-                }
-            }
-        }
-        match &context {
-            EditorContext::Suppressed => return Ok(None),
-            EditorContext::ImportPath { prefix, package } => {
-                let base = base_dir_from_uri(&uri);
-                let items = import_path_completion_items(&base, prefix, *package);
-                return Ok(Some(CompletionResponse::Array(items)));
-            }
-            EditorContext::SelectiveImport {
-                type_only,
-                package,
-                path,
-                already,
-                close_at,
-            } => {
-                let base = base_dir_from_uri(&uri);
-                if let Some(path) = path {
-                    if let Some(items) = selective_import_completion_items(
-                        &base, path, *package, *type_only, already,
-                    ) {
-                        return Ok(Some(CompletionResponse::Array(items)));
-                    }
-                } else {
-                    let items = import_export_discovery_items(
-                        &base,
-                        *package,
-                        *type_only,
-                        already,
-                        &state.source,
-                        offset,
-                        *close_at,
-                    );
-                    if !items.is_empty() {
-                        return Ok(Some(CompletionResponse::Array(items)));
-                    }
-                }
-            }
-            EditorContext::CallArguments { .. } => {
-                let index = self.workspace_index.lock().await;
-                if let Some(items) =
-                    named_argument_completion_items(state, &index, &uri, &state.source, offset)
-                {
-                    return Ok(Some(CompletionResponse::Array(items)));
-                }
-            }
-            _ => {}
-        }
-
-        // Task positions are classified from the text alone, so they work even
-        // when the file doesn't parse or resolve (no symbols yet).
-        if let Some(items) = task_completion_items(&state.source, state.effective_symbols(), offset)
-        {
-            return Ok(Some(CompletionResponse::Array(items)));
-        }
-
-        let symbols = match state.effective_symbols() {
-            Some(s) => s,
-            None => return Ok(Some(CompletionResponse::Array(keyword_items()))),
-        };
-
-        if let Some(items) = member_completion_items(&state.source, offset, symbols) {
-            return Ok(Some(CompletionResponse::Array(items)));
-        }
-
-        // Case 1: after `path::` — enumerate section fields, enum variants,
-        // function-group members, or imported symbols
-        if let Some(path) = path_before_cursor(&state.source, pos) {
-            if let Some(section) = symbols.sections.get(&path) {
-                return Ok(Some(CompletionResponse::Array(section_field_completions(
-                    symbols, &path, section,
-                ))));
-            }
-
-            if path.len() == 1 {
-                if let Some(items) = enum_or_group_path_completions(symbols, &path[0]) {
-                    return Ok(Some(CompletionResponse::Array(items)));
-                }
-            }
-
-            if symbols.imports.contains_key(&path[0]) {
-                if let Some(imported_sym) = state.effective_import_symbols().get(&path[0]) {
-                    if path.len() == 1 {
-                        // base:: → top-level exported symbols of imported file
-                        return Ok(Some(CompletionResponse::Array(import_completion_items(
-                            imported_sym,
-                        ))));
-                    } else {
-                        // base::SectionName:: → fields of that section in imported file
-                        let section_path = path[1..].to_vec();
-                        if let Some(section) = imported_sym.sections.get(&section_path) {
-                            return Ok(Some(CompletionResponse::Array(section_field_completions(
-                                imported_sym,
-                                &section_path,
-                                section,
-                            ))));
-                        }
-                    }
-                }
-                return Ok(Some(CompletionResponse::Array(vec![])));
-            }
-
-            return Ok(Some(CompletionResponse::Array(vec![])));
-        }
-
-        // Case 2: after bare `:` — type annotation position → offer type keywords
-        // `f(a: |)` has a colon too, but it is a named argument, not a type annotation.
-        let in_call_value = matches!(
-            &context,
-            EditorContext::CallArguments {
-                value_of: Some(_),
-                ..
-            }
-        );
-        if !in_call_value && is_in_type_position(&state.source, pos) {
-            return Ok(Some(CompletionResponse::Array(type_keyword_items())));
-        }
-
-        // Case 3: default expression position — tiered so locals rank first.
-        let snippets = self.client_features.lock().await.completion_snippets;
-        let mut items: Vec<CompletionItem> =
-            scope_completion_items(&local_names_at(&state.source, offset));
-        {
-            let index = self.workspace_index.lock().await;
-            items.extend(constructor_completion_items(
-                symbols, &index, &uri, snippets,
-            ));
-        }
-        items.extend(run_interpolation_params(&state.source, offset));
-        items.extend(
-            function_completion_items(&symbols.functions, snippets)
-                .into_iter()
-                .map(|item| {
-                    let tier = if BUILTIN_FUNCTION_NAMES.contains(&item.label.as_str()) {
-                        3
-                    } else {
-                        1
-                    };
-                    with_tier(item, tier)
-                }),
-        );
-        for (name, entry) in &symbols.globals {
-            let detail = match entry {
-                spar::resolver::GlobalEntry::Var { ty, .. } => Some(format_spar_type(ty)),
-                spar::resolver::GlobalEntry::Dynamic { .. } => Some("dynamic".to_string()),
-            };
-            items.push(with_tier(
-                CompletionItem {
-                    label: name.clone(),
-                    kind: Some(CompletionItemKind::VARIABLE),
-                    detail,
-                    ..Default::default()
-                },
-                1,
-            ));
-        }
-        for (path, section) in &symbols.sections {
-            if section.canonical {
-                continue;
-            }
-            if let Some(first) = path.first() {
-                items.push(with_tier(
-                    CompletionItem {
-                        label: first.clone(),
-                        kind: Some(CompletionItemKind::MODULE),
-                        ..Default::default()
-                    },
-                    1,
-                ));
-            }
-        }
-        for alias in symbols.imports.keys() {
-            items.push(with_tier(
-                CompletionItem {
-                    label: alias.clone(),
-                    kind: Some(CompletionItemKind::MODULE),
-                    ..Default::default()
-                },
-                2,
-            ));
-        }
-        items.extend(builtin_items().into_iter().map(|item| with_tier(item, 3)));
-        items.extend(
-            type_keyword_items()
-                .into_iter()
-                .map(|item| with_tier(item, 4)),
-        );
-        items.extend(keyword_items().into_iter().map(|item| with_tier(item, 9)));
-
-        // In `f(param: |)`, locals whose type matches the parameter come first.
-        {
-            let index = self.workspace_index.lock().await;
-            if let Some(expected) = expected_value_type(state, &index, &uri, &state.source, offset)
-            {
-                for item in &mut items {
-                    let is_local = item
-                        .sort_text
-                        .as_deref()
-                        .is_some_and(|text| text.starts_with("0_"));
-                    if is_local && item.detail.as_deref() == Some(expected.as_str()) {
-                        item.sort_text = Some(format!("00_{}", item.label));
-                    }
-                }
-            }
-        }
-
-        // A local may shadow a same-named global/function: keep the best-ranked
-        // (lowest tier) entry per label.
-        items.sort_by(|a, b| a.sort_text.cmp(&b.sort_text));
-        let mut seen = HashSet::new();
-        items.retain(|item| seen.insert(item.label.clone()));
-
-        Ok(Some(CompletionResponse::Array(items)))
+        self.completion_raw(params).await.map(clean_lsp::completion)
     }
 
     async fn completion_resolve(&self, item: CompletionItem) -> Result<CompletionItem> {
-        let features = self.client_features.lock().await.clone();
-        let index = self.workspace_index.lock().await;
-        Ok(enrich_completion_from_index(
-            item,
-            &index,
-            features.completion_resolve_detail,
-            features.completion_resolve_documentation,
-        ))
+        self.completion_resolve_raw(item).await.map(clean_lsp::completion_resolve)
     }
 
     async fn signature_help(&self, params: SignatureHelpParams) -> Result<Option<SignatureHelp>> {
-        let uri = params.text_document_position_params.text_document.uri;
-        let pos = params.text_document_position_params.position;
-        let docs = self.documents.lock().await;
-        let Some(state) = docs.get(&uri) else {
-            return Ok(None);
-        };
-        let offset = lsp_pos_to_byte_offset(&state.source, pos);
-        let index = self.workspace_index.lock().await;
-        Ok(signature_help_at(
-            state,
-            &index,
-            &uri,
-            &state.source,
-            offset,
-        ))
+        self.signature_help_raw(params).await.map(clean_lsp::signature_help)
     }
 
     async fn document_symbol(
@@ -2226,7 +1419,7 @@ mod tests {
     fn interpolation_in_native_and_bash_bodies_offers_only_task_params() {
         for header in ["run", "run bash"] {
             let marked = format!(
-                "var region: str = \"w\";\ntask Deploy(environment: str, *extra: str) {{\n    {header} {{ echo ${{|"
+                "var region: string = \"w\";\ntask Deploy(environment: string, *extra: string) {{\n    {header} {{ echo ${{|"
             );
             let labels = task_labels_at_cursor(&marked).unwrap();
             assert_eq!(labels, ["environment", "extra"], "{header}");
@@ -2311,9 +1504,9 @@ mod tests {
     #[test]
     fn completion_only_suggests_task_params_in_run_interpolation() {
         let src = concat!(
-            "var environment: str = \"global\";\n",
-            "var region: str = \"west\";\n",
-            "task Deploy(environment: str) { run bash { echo ${environment}; }; };\n",
+            "var environment: string = \"global\";\n",
+            "var region: string = \"west\";\n",
+            "task Deploy(environment: string) { run bash { echo ${environment}; }; };\n",
         );
         let offset = src.rfind("environment}").expect("interpolation") + 2;
         let tokens = Lexer::new(src).tokenize().expect("lex");
@@ -2328,9 +1521,9 @@ mod tests {
 
     #[test]
     fn completion_recovers_task_params_immediately_after_interpolation_start() {
-        let valid = "task Deploy(environment: str, *extra: str) { run { echo ok; }; };\n";
+        let valid = "task Deploy(environment: string, *extra: string) { run { echo ok; }; };\n";
         let symbols = resolve_src(valid);
-        let src = "task Deploy(environment: str, *extra: str) { run { echo ${";
+        let src = "task Deploy(environment: string, *extra: string) { run { echo ${";
         // A native body's `${` takes any Spar expression, so the task's
         // parameters are offered by the general expression completion (see
         // `run_interpolation_params`) rather than exclusively here.
@@ -2347,10 +1540,7 @@ mod tests {
 
     #[test]
     fn completion_after_dot_suggests_fields_of_named_type() {
-        let symbols = resolve_src(concat!(
-            "type [Human]{ name: str; age: int; };\n",
-            "var person: Human = { name: \"Ada\"; age: 36; };\n",
-        ));
+        let symbols = resolve_src("struct Human { name: string; age: int; }; var person: Human = Human(name: \"Ada\", age: 36);");
         let items = member_completion_items("person.", "person.".len(), &symbols)
             .expect("member completion context");
 
@@ -2367,26 +1557,10 @@ mod tests {
     }
 
     #[test]
-    fn completion_after_dot_suggests_fields_of_a_section() {
-        // Regression: a section reference (as opposed to a var typed with a
-        // named type) fell through member_completion_items entirely — it
-        // never checked symbols.sections, so `Environment.` (a very common
-        // real-world pattern: `[Environment] -> SomeType { ... }` then
-        // `Environment.field` elsewhere) silently returned an empty
-        // completion list instead of the section's own fields.
-        let symbols = resolve_src(concat!(
-            "export type [HyprlandEnvironmentType]{ terminal: str; launcher: str; };\n",
-            "[Environment] -> HyprlandEnvironmentType {\n",
-            "    terminal: \"kitty\";\n",
-            "    launcher: \"wofi\";\n",
-            "};\n",
-        ));
-        let items = member_completion_items("Environment.", "Environment.".len(), &symbols)
-            .expect("member completion context");
-
-        let mut labels: Vec<&str> = items.iter().map(|item| item.label.as_str()).collect();
-        labels.sort();
-        assert_eq!(labels, ["launcher", "terminal"]);
+    fn completion_after_dot_on_a_declaration_does_not_offer_instance_fields() {
+        let symbols = resolve_src("struct Environment { terminal: string; launcher: string; };");
+        let items = member_completion_items("Environment.", "Environment.".len(), &symbols).unwrap();
+        assert!(items.is_empty());
     }
 
     #[test]
@@ -2414,8 +1588,8 @@ mod tests {
     fn completion_after_dot_suggests_function_group_members() {
         let symbols = resolve_src(concat!(
             "functionGroup Convert {\n",
-            "    function toText(value: int) -> str { return str(value); }\n",
-            "    function toBool(value: str) -> bool { return bool(value); }\n",
+            "    function toText(value: int) -> string { return string(value: value); }\n",
+            "    function toBool(value: string) -> bool { return bool(value: value); }\n",
             "};\n",
         ));
         let items = member_completion_items("Convert.", "Convert.".len(), &symbols)
@@ -2494,14 +1668,14 @@ mod tests {
     fn hover_on_task_name_shows_signature_and_description() {
         let src = concat!(
             "task Build { run { cargo build; }; };\n",
-            "task Deploy(environment: str = \"staging\", *extra: str) {\n",
+            "task Deploy(environment: string = \"staging\", *extra: string) {\n",
             "    description: \"Deploy to an environment\";\n",
             "    dependsOn: [Build];\n",
             "    run { ./deploy.sh ${environment} ${extra}; };\n",
             "};\n",
         );
         let hover = task_hover(src, "Deploy", 0);
-        assert!(hover.contains("task Deploy(environment: str = \"staging\", *extra: str)"));
+        assert!(hover.contains("task Deploy(environment: string = \"staging\", *extra: string)"));
         assert!(hover.contains("Deploy to an environment"));
         assert!(hover.contains("Depends on: `Build`"));
     }
@@ -2509,20 +1683,20 @@ mod tests {
     #[test]
     fn hover_on_task_param_declaration_shows_default_and_variadic_marker() {
         let src = concat!(
-            "task Deploy(environment: str = \"staging\", *extra: str) {\n",
+            "task Deploy(environment: string = \"staging\", *extra: string) {\n",
             "    run { ./deploy.sh ${environment} ${extra}; };\n",
             "};\n",
         );
         let environment = task_hover(src, "environment", 0);
-        assert!(environment.contains("environment: str = \"staging\""));
+        assert!(environment.contains("environment: string = \"staging\""));
         let extra = task_hover(src, "extra", 0);
-        assert!(extra.contains("*extra: str"));
+        assert!(extra.contains("*extra: string"));
     }
 
     #[test]
     fn hover_on_task_param_interpolation_matches_declaration_hover() {
         let src = concat!(
-            "task Deploy(environment: str = \"staging\") {\n",
+            "task Deploy(environment: string = \"staging\") {\n",
             "    run { ./deploy.sh ${environment}; };\n",
             "};\n",
         );
@@ -2563,11 +1737,11 @@ mod tests {
 
     #[test]
     fn hover_type_enum_group_shows_type_declaration() {
-        let src = "type [Border]{ width: int; };\n";
+        let src = "struct Border{ width: int; };\n";
         let symbols = resolve_src(src);
         let pos = word_pos(src, "Border", 0);
         let value = hover_type_enum_group(&symbols, src, pos, "Border").expect("type hover");
-        assert!(value.contains("type [Border]"), "{value}");
+        assert!(value.contains("struct Border"), "{value}");
         assert!(value.contains("width: int"), "{value}");
     }
 
@@ -2609,7 +1783,7 @@ mod tests {
         let symbols = resolve_src(src);
         let pos = word_pos(src, "onStart", 1);
         let value = hover_type_enum_group(&symbols, src, pos, "onStart").expect("member hover");
-        assert!(value.contains("function onStart() -> int"), "{value}");
+        assert!(value.contains("fn onStart() -> int"), "{value}");
     }
 
     #[test]
@@ -2618,6 +1792,65 @@ mod tests {
         let symbols = resolve_src(src);
         let pos = word_pos(src, "x", 0);
         assert!(hover_type_enum_group(&symbols, src, pos, "x").is_none());
+    }
+
+    #[test]
+    fn hover_type_enum_group_includes_doc_comment_on_type_and_enum() {
+        let src = concat!(
+            "/// A border's stroke width.\n",
+            "struct Border{ width: int; };\n",
+            "/// Traffic light colors.\n",
+            "enum Color { Red, Green, Blue };\n",
+        );
+        let symbols = resolve_src(src);
+        let border_pos = word_pos(src, "Border", 0);
+        let border = hover_type_enum_group(&symbols, src, border_pos, "Border").expect("type hover");
+        assert!(border.contains("A border's stroke width."), "{border}");
+
+        let color_pos = word_pos(src, "Color", 0);
+        let color = hover_type_enum_group(&symbols, src, color_pos, "Color").expect("enum hover");
+        assert!(color.contains("Traffic light colors."), "{color}");
+    }
+
+    #[test]
+    fn format_hover_struct_includes_doc_comment() {
+        let src = concat!(
+            "/// A bible verser struct\n",
+            "struct BibleVerses { text: string; };\n",
+        );
+        let symbols = resolve_src(src);
+        let path = vec!["BibleVerses".to_string()];
+        let struct_entry = symbols.structs.get(&path).expect("struct entry");
+        let value = format_hover_struct(&symbols, &path, struct_entry, Some(src));
+        assert!(value.contains("struct BibleVerses"), "{value}");
+        assert!(value.contains("A bible verser struct"), "{value}");
+    }
+
+    #[test]
+    fn format_hover_struct_omits_doc_comment_when_source_unknown() {
+        let src = concat!(
+            "/// A bible verser struct\n",
+            "struct BibleVerses { text: string; };\n",
+        );
+        let symbols = resolve_src(src);
+        let path = vec!["BibleVerses".to_string()];
+        let struct_entry = symbols.structs.get(&path).expect("struct entry");
+        let value = format_hover_struct(&symbols, &path, struct_entry, None);
+        assert!(value.contains("struct BibleVerses"), "{value}");
+        assert!(!value.contains("A bible verser struct"), "{value}");
+    }
+
+    #[test]
+    fn format_hover_function_includes_doc_comment() {
+        let src = concat!(
+            "/// Adds two numbers.\n",
+            "fn add(a: int, b: int) -> int { return a + b; };\n",
+        );
+        let symbols = resolve_src(src);
+        let entry = symbols.functions.get("add").expect("function entry");
+        let value = format_hover_function("add", entry, Some(src));
+        assert!(value.contains("fn add(a: int, b: int) -> int"), "{value}");
+        assert!(value.contains("Adds two numbers."), "{value}");
     }
 
     #[test]
@@ -2688,7 +1921,7 @@ mod tests {
             "export var unrelated: int = 0;\nfunction make() -> int { return 1; };\n",
         )
         .unwrap();
-        let main_src = "import { make } from \"./base\";\nvar value: int = make();\n";
+        let main_src = "use mod base::{ make };\nvar value: int = make();\n";
         let main_path = dir.join("main.spar");
         std::fs::write(&main_path, main_src).unwrap();
         let main_uri = Url::from_file_path(&main_path).unwrap();
@@ -2719,7 +1952,7 @@ mod tests {
         .unwrap();
 
         // `other.spar` imports `make` specifically — should be searched.
-        let other_src = "import { make } from \"base.spar\";\nvar a: int = make();\n";
+        let other_src = "use mod base::{ make };\nvar a: int = make();\n";
         let other_path = dir.join("other.spar");
         std::fs::write(&other_path, other_src).unwrap();
 
@@ -2729,7 +1962,7 @@ mod tests {
         // `make`, so its local `make` must NOT be reported as a reference
         // to base.spar's `make`.
         let unrelated_src = concat!(
-            "import { helper } from \"base.spar\";\n",
+            "use mod base::{ helper };\n",
             "function make() -> int { return 99; };\n",
             "var b: int = make();\n",
         );
@@ -2764,12 +1997,7 @@ mod tests {
     }
 
     fn span(line: u32, col: u32, start: usize, end: usize) -> Span {
-        Span {
-            line,
-            col,
-            start,
-            end,
-        }
+        Span::new(start, end, line, col)
     }
 
     #[test]
@@ -2823,14 +2051,14 @@ mod tests {
     #[test]
     fn type_error_with_hint_maps_range_correctly() {
         let err = SparError::TypeError {
-            message: "expected int, got str".to_string(),
-            hint: Some("consider using str()".to_string()),
+            message: "expected int, got string".to_string(),
+            hint: Some("consider using string()".to_string()),
             span: span(5, 10, 60, 65),
         };
         let diag = spar_error_to_diagnostic(&err);
         assert_eq!(diag.range.start.line, 4);
         assert_eq!(diag.range.start.character, 9);
-        assert!(diag.message.contains("consider using str()"));
+        assert!(diag.message.contains("consider using string()"));
     }
 
     #[test]
@@ -3098,10 +2326,10 @@ mod tests {
     fn format_type_handles_all_kltype_variants() {
         assert_eq!(format_spar_type(&SparType::Int), "int");
         assert_eq!(format_spar_type(&SparType::Float), "float");
-        assert_eq!(format_spar_type(&SparType::Str), "str");
+        assert_eq!(format_spar_type(&SparType::Str), "string");
         assert_eq!(format_spar_type(&SparType::Bool), "bool");
-        assert_eq!(format_spar_type(&SparType::Section), "section");
-        assert_eq!(format_spar_type(&SparType::Shell), "shell");
+        assert_eq!(format_spar_type(&SparType::InlineRecord), "Record");
+        assert_eq!(format_spar_type(&SparType::Shell), "ShellPlan");
         assert_eq!(
             format_spar_type(&SparType::List(Box::new(SparType::Int))),
             "List<int>"
@@ -3110,7 +2338,7 @@ mod tests {
             format_spar_type(&SparType::List(Box::new(SparType::List(Box::new(
                 SparType::Str
             ))))),
-            "List<List<str>>"
+            "List<List<string>>"
         );
     }
 
@@ -3188,7 +2416,15 @@ mod tests {
 
     #[test]
     fn four_segment_namespace_path_produces_no_diagnostics() {
-        let src = "[A]{\n    b: section = {\n        c: section = {\n            d: section = {\n                e: int = 1;\n            };\n        };\n    };\n};\nvar x: int = A.b.c.d.e;";
+        // Unified structs are types, not static namespaces — a top-level
+        // struct declaration must be instantiated before its fields can be
+        // accessed, unlike the old `[Section]` model this test predates. The
+        // leaf of a nested `Record` is itself dynamically typed, so `x` is
+        // typed `Record`, not `int` (which would need a `.asInt()` bridge —
+        // avoided here since that's a method call, and this lightweight
+        // `analyze()` path flags method calls as needing the compiled
+        // runtime, which isn't what this test is checking).
+        let src = "struct A {\n    b: Record = {\n        c: {\n            d: {\n                e: 1;\n            };\n        };\n    };\n};\nvar a: A = A();\nvar x: Record = a.b.c.d.e;";
         let state = SparLanguageServer::analyze(src, std::path::Path::new("."));
         let diags = state.diagnostics();
         assert!(
@@ -3203,7 +2439,7 @@ mod tests {
     #[test]
     fn build_version_exposes_intelligence_core_identity() {
         let version = spar_ls_version();
-        assert!(version.contains("spar-ls 0.6.0"), "{version}");
+        assert!(version.contains(concat!("spar-ls ", env!("CARGO_PKG_VERSION"))), "{version}");
         assert!(version.contains("intelligence-core-v2"), "{version}");
     }
 
@@ -3227,15 +2463,21 @@ mod tests {
     fn formatter_probe_and_lsp_use_same_safe_formatter() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.spar");
-        let source = "struct Config { prompt: section = { enabled: true; path: { enabled: true; maxWidth: 512; }; }; };";
+        let source = "struct Config { prompt: Record = { enabled: true; path: { enabled: true; maxWidth: 512; }; }; };";
         std::fs::write(&path, source).unwrap();
 
         let from_probe = format_file_for_probe(&path).unwrap();
         let from_lsp = format_document_source(source).unwrap();
 
         assert_eq!(from_probe, from_lsp);
-        assert!(from_probe.contains("prompt: section = {\n"), "{from_probe}");
-        assert!(from_probe.contains("path: {\n"), "{from_probe}");
+        assert!(from_probe.contains("prompt: Record = {\n"), "{from_probe}");
+        // The inner block is short enough that the canonical formatter (`spar
+        // fmt`) keeps it on one line — matches `spar fmt`'s own output for
+        // the same source, confirmed directly.
+        assert!(
+            from_probe.contains("path: { enabled: true; maxWidth: 512; };"),
+            "{from_probe}"
+        );
     }
 
     #[test]
@@ -3252,7 +2494,7 @@ mod tests {
 
     #[test]
     fn lsp_formatter_preserves_nested_boolean_values() {
-        let source = "var config: section = { python: { enabled: true; }; kids: true; };";
+        let source = "var config: Record = { python: { enabled: true; }; kids: true; };";
 
         let formatted = format_document_source(source).expect("safe LSP formatting");
 
@@ -3266,8 +2508,8 @@ mod tests {
     #[test]
     fn lsp_formatter_preserves_shell_environment_prefixes() {
         let source = concat!(
-            "function main() -> shell {\n",
-            "    return shell {\n",
+            "function main() -> __shell {\n",
+            "    return __shell {\n",
             "        RUST_LOG=debug cargo check;\n",
             "    };\n",
             "};\n",
@@ -3284,18 +2526,18 @@ mod tests {
     #[test]
     fn lsp_formatter_uses_readable_config_layout() {
         let source = concat!(
-            "import { greet, build, showFile, rsBinInstall, zipOccLang } from \"functions.spar\";\n",
+            "use mod functions::{greet, build, showFile, rsBinInstall, zipOccLang};\n",
             "struct Config {\n",
-            "    aliases: List<Alias> = [{ name: \"gs\"; command: [\"git\", \"status\"]; }];\n",
-            "    prompt: Prompt = { enabled: true; path: { enabled: true; parentLength: 64; maxLastLength: 96; maxWidth: 512; }; git: { enabled: true; showBranch: true; showStaged: true; }; };\n",
+            "    aliases: List<Record> = [{ name: \"gs\"; command: [\"git\", \"status\"]; }];\n",
+            "    prompt: Record = { enabled: true; path: { enabled: true; parentLength: 64; maxLastLength: 96; maxWidth: 512; }; git: { enabled: true; showBranch: true; showStaged: true; }; };\n",
             "};\n",
         );
 
         let formatted = format_document_source(source).expect("safe LSP formatting");
 
-        assert!(formatted.contains("import {\n    greet,"), "{formatted}");
+        assert!(formatted.contains("use mod functions::{\n    greet,"), "{formatted}");
         assert!(
-            formatted.contains("aliases: List<Alias> = [\n        {\n"),
+            formatted.contains("aliases: List<Record> = [\n        {\n"),
             "{formatted}"
         );
         assert!(formatted.contains("path: {\n"), "{formatted}");
@@ -3426,7 +2668,7 @@ mod tests {
     #[test]
     fn semantic_tokens_task_fields_and_interpolations_are_classified() {
         let src = concat!(
-            "task Deploy(environment: str) {\n",
+            "task Deploy(environment: string) {\n",
             "    description: \"Deploy\";\n",
             "    dependsOn: [];\n",
             "    env: { TARGET: \"prod\"; };\n",
@@ -3493,7 +2735,7 @@ mod tests {
     #[test]
     fn semantic_tokens_native_run_body_classifies_params_and_command_words() {
         let src = concat!(
-            "task Deploy(environment: str) {\n",
+            "task Deploy(environment: string) {\n",
             "    run { echo ${environment}; };\n",
             "};\n",
         );
@@ -3508,7 +2750,7 @@ mod tests {
         }));
         assert!(
             find_tok(&tokens, "echo", src).is_some(),
-            "native run bodies get the same command highlighting as shell {{}} blocks"
+            "native run bodies get the same command highlighting as __shell {{}} blocks"
         );
     }
 
@@ -3528,16 +2770,16 @@ mod tests {
     }
 
     #[test]
-    fn semantic_tokens_section_name_classified_as_section() {
-        let src = "[Server]{ host: str = \"x\"; };";
+    fn semantic_tokens_struct_name_classified_as_struct() {
+        let src = "struct Server { host: string = \"x\"; };";
         let tokens = decode_semantic_tokens(src);
         let tok = find_tok(&tokens, "Server", src).expect("Server not found");
-        assert_eq!(tok.token_type, TT_SECTION);
+        assert_eq!(tok.token_type, TT_TYPE);
     }
 
     #[test]
-    fn semantic_tokens_section_field_classified_as_property() {
-        let src = "[Server]{ host: str = \"x\"; };";
+    fn semantic_tokens_struct_field_classified_as_property() {
+        let src = "struct Server { host: string = \"x\"; };";
         let tokens = decode_semantic_tokens(src);
         let tok = find_tok(&tokens, "host", src).expect("host not found");
         assert_eq!(tok.token_type, TT_PROPERTY);
@@ -3568,7 +2810,7 @@ mod tests {
 
     #[test]
     fn semantic_tokens_type_decl_name_classified_as_type() {
-        let src = "type [PostgresType]{ image: str; };";
+        let src = "struct PostgresType{ image: string; };";
         let tokens = decode_semantic_tokens(src);
         let tok = find_tok(&tokens, "PostgresType", src).expect("PostgresType not found");
         assert_eq!(tok.token_type, TT_TYPE);
@@ -3576,7 +2818,7 @@ mod tests {
 
     #[test]
     fn semantic_tokens_named_type_field_reference_classified_as_type() {
-        let src = "type [Border]{ width: int; };\ntype [Decoration]{ border: Border; };";
+        let src = "struct Border{ width: int; };\nstruct Decoration { border: Border; };";
         let tokens = decode_semantic_tokens(src);
         let lines: Vec<&str> = src.lines().collect();
         let border_type_toks = tokens
@@ -3592,7 +2834,7 @@ mod tests {
                 end <= line.len() && &line[start..end] == "Border" && t.token_type == TT_TYPE
             })
             .count();
-        // One for the `[Border]` declaration, one for the `border: Border;` reference.
+        // One for the `Border` type declaration, one for the `border: Border;` reference.
         assert_eq!(
             border_type_toks, 2,
             "expected both the Border declaration and its reference to be TT_TYPE"
@@ -3600,22 +2842,22 @@ mod tests {
     }
 
     #[test]
-    fn semantic_tokens_section_type_binding_classified_as_type() {
-        let src = "type [Human]{ name: str; };\n[Man] -> Human {\n    name: \"John\";\n};";
+    fn semantic_tokens_struct_type_binding_classified_as_type() {
+        let src = "struct Human { name: string; };\nstruct Man { name: string = \"John\"; };";
         let tokens = decode_semantic_tokens(src);
         let tok = find_tok(&tokens, "Human", src).filter(|t| t.token_type == TT_TYPE);
         assert!(
             tok.is_some(),
-            "expected the `-> Human` binding to be classified as a type"
+            "expected the `: Human` struct binding to be classified as a type"
         );
     }
 
     #[test]
-    fn semantic_tokens_named_var_and_section_field_types_classified_as_type() {
+    fn semantic_tokens_named_var_and_struct_field_types_classified_as_type() {
         let src = concat!(
-            "type [HyprlandEnvironmentType]{ name: str; };\n",
+            "struct HyprlandEnvironmentType{ name: string; };\n",
             "var environment: HyprlandEnvironmentType;\n",
-            "[Config]{ environment: HyprlandEnvironmentType = {}; };\n",
+            "struct Config { environment: HyprlandEnvironmentType; };\n",
         );
         let tokens = decode_semantic_tokens(src);
         let lines: Vec<&str> = src.lines().collect();
@@ -3640,7 +2882,7 @@ mod tests {
     fn semantic_tokens_enum_and_function_group_value_qualifiers_keep_their_kinds() {
         let src = concat!(
             "enum LbAlgorithm { LeastConn };\n",
-            "type [Balancer]{ algorithm: LbAlgorithm; };\n",
+            "struct Balancer{ algorithm: LbAlgorithm; };\n",
             "functionGroup EdgeInsect {\n",
             "    function only() -> [int] { return [1]; }\n",
             "};\n",
@@ -3672,20 +2914,20 @@ mod tests {
         // The user's actual ask: "even in the import system" — a
         // selectively-imported name should get its real semantic color,
         // not fall through as plain text. After expand_imports splices
-        // the requested names in, they're ordinary Type/Section
+        // the requested names in, they're ordinary Type/Struct
         // declarations positioned at their own spot in the import braces
         // (see spar's retag_top_level_span), so they get colored exactly
-        // like a locally-declared type/section would.
+        // like a locally-declared type/struct would.
         use std::fs;
         let dir =
             std::env::temp_dir().join(format!("spar_ls_import_tok_test_{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         fs::write(
             dir.join("shared.spar"),
-            "export type [PostgresType]{ image: str; };\nexport [Colors]{ red: str = \"#f00\"; };\n",
+            "export struct PostgresType{ image: string; };\nexport struct Colors { red: string = \"#f00\"; };\n",
         )
         .unwrap();
-        let src = "import { PostgresType, Colors } from \"shared.spar\";\n";
+        let src = "use mod shared::{ PostgresType, Colors };\n";
         let tokens = spar::lexer::Lexer::new(src).tokenize().unwrap();
         let mut program = spar::parser::Parser::new(tokens).parse().unwrap();
         let mut loader = spar::loader::ImportLoader::new(&dir);
@@ -3700,8 +2942,8 @@ mod tests {
             "expected the imported PostgresType to get a TT_TYPE token"
         );
         assert!(
-            raw.iter().any(|t| t.token_type == TT_SECTION),
-            "expected the imported Colors section to get a TT_SECTION token"
+            raw.iter().filter(|t| t.token_type == TT_TYPE).count() >= 2,
+            "expected the imported Colors struct to get a TT_STRUCT token"
         );
 
         let _ = fs::remove_dir_all(&dir);
@@ -3718,7 +2960,7 @@ mod tests {
         fs::write(
             dir.join("other.spar"),
             concat!(
-                "export type [ImportedType]{ value: str; };\n",
+                "export struct ImportedType{ value: string; };\n",
                 "export enum ImportedEnum { First };\n",
                 "functionGroup ImportedGroup {\n",
                 "    function make() -> int { return 1; }\n",
@@ -3726,10 +2968,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let src = concat!(
-            "import { ImportedType, ImportedEnum, ImportedGroup } ",
-            "from \"other.spar\";\n",
-        );
+        let src = "use mod other::{ ImportedType, ImportedEnum, ImportedGroup };\n";
         let state = SparLanguageServer::analyze(src, &dir);
         assert!(
             state.errors.is_empty(),
@@ -3810,7 +3049,7 @@ mod tests {
             .unwrap();
         let formatted =
             spar::formatter::format_program(&parsed, &spar::formatter::FormatConfig::default());
-        assert!(formatted.contains("async function main() -> int"));
+        assert!(formatted.contains("async fn main() -> int"));
         assert!(formatted.contains("return await value();"));
     }
 
@@ -3828,15 +3067,11 @@ mod tests {
     #[test]
     fn semantic_tokens_classify_shell_syntax_and_type() {
         let src = concat!(
-            "function plan() -> shell { return command echo hi; };\n",
-            "function run() -> int { var r: ExecResult = exec shell { true; }; return r.exitCode; };\n",
+            "function plan() -> __shell { return __shell { echo hi; }; };\n",
+            "function run() -> int { var r: ExecResult = exec __shell { true; }; return r.exitCode; };\n",
         );
         let tokens = decode_semantic_tokens(src);
-        assert_eq!(find_tok(&tokens, "shell", src).unwrap().token_type, TT_TYPE);
-        assert_eq!(
-            find_tok(&tokens, "command", src).unwrap().token_type,
-            TT_KEYWORD
-        );
+        assert_eq!(find_tok(&tokens, "__shell", src).unwrap().token_type, TT_TYPE);
         assert_eq!(
             find_tok(&tokens, "exec", src).unwrap().token_type,
             TT_KEYWORD
@@ -3848,11 +3083,41 @@ mod tests {
                     let line = src.lines().nth(1).unwrap();
                     let start = token.start_char as usize;
                     let end = start + token.length as usize;
-                    line.get(start..end) == Some("shell")
+                    line.get(start..end) == Some("__shell")
                 }
             })
             .expect("shell block keyword not found");
         assert_eq!(block_shell.token_type, TT_KEYWORD);
+    }
+
+    #[test]
+    fn keyword_completion_omits_command_and_shell() {
+        let labels: Vec<String> = keyword_items().into_iter().map(|item| item.label).collect();
+        for word in ["command", "shell", "__shell"] {
+            assert!(!labels.iter().any(|label| label == word), "{word} offered");
+        }
+    }
+
+    #[test]
+    fn tilde_marker_is_a_keyword_and_command_words_are_not() {
+        let src = "function f() -> int { ~ echo hi; return 0; };\n";
+        let tokens = decode_semantic_tokens(src);
+        assert_eq!(find_tok(&tokens, "~", src).unwrap().token_type, TT_KEYWORD);
+        let echo = find_tok(&tokens, "echo", src).expect("echo token");
+        assert_ne!(echo.token_type, TT_KEYWORD);
+    }
+
+    #[test]
+    fn command_identifier_is_not_a_keyword() {
+        let src = "struct Tool { command: string = \"x\"; };\nfunction command(name: string) -> string { return name; };\nvar out: string = command(name: \"x\");\n";
+        let tokens = decode_semantic_tokens(src);
+        for token in tokens.iter().filter(|t| {
+            let line = src.lines().nth(t.line as usize).unwrap_or("");
+            let start = t.start_char as usize;
+            line.get(start..start + t.length as usize) == Some("command")
+        }) {
+            assert_ne!(token.token_type, TT_KEYWORD);
+        }
     }
 
     #[test]
@@ -3872,7 +3137,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let imported_path = dir.join("base.spar");
         std::fs::write(&imported_path, "function make() -> int { return 1; };\n").unwrap();
-        let src = "import \"./base\";\nvar value: int = base::make();\n";
+        let src = "use mod base;\nvar value: int = base::make();\n";
         let uri = Url::from_file_path(dir.join("main.spar")).unwrap();
         let state = SparLanguageServer::analyze(src, &dir);
         let location = definition_at(&uri, &state, Position::new(1, 24)).expect("definition");
@@ -3911,7 +3176,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let base_path = dir.join("base.spar");
         std::fs::write(&base_path, "function make() -> int { return 1; };\n").unwrap();
-        let main_src = "import \"base.spar\";\nvar value: int = base::make();\n";
+        let main_src = "use mod base;\nvar value: int = base::make();\n";
         let main_path = dir.join("main.spar");
         std::fs::write(&main_path, main_src).unwrap();
         let main_uri = Url::from_file_path(&main_path).unwrap();
@@ -3962,14 +3227,26 @@ mod tests {
     }
 
     #[test]
+    fn references_include_task_dependency_argument_expressions() {
+        let source = "task Child(value: string) { run { echo child; }; };\n\
+                      task Root(value: string) { dependsOn: [Child(value: value)]; run { echo root; }; };";
+        let tokens = Lexer::new(source).tokenize().expect("lex");
+        let program = Parser::new(tokens).parse().expect("parse");
+        let mut references = Vec::new();
+        collect_program_refs(&program, RefTarget::Bare("value"), &mut references);
+        assert_eq!(references.len(), 1);
+        assert_eq!(&source[references[0].start..references[0].end], "value");
+    }
+
+    #[test]
     fn semantic_tokens_classify_attribute_and_schema_keyword() {
-        let src = "#[emit]\nstruct A { x: int = 1; };\n";
+        let src = "#![LoadEnv]\nstruct A { x: int = 1; };\n";
         let tokens = decode_semantic_tokens(src);
         assert_eq!(
-            find_tok(&tokens, "emit", src).unwrap().token_type,
+            find_tok(&tokens, "LoadEnv", src).unwrap().token_type,
             TT_DECLARATION_KEYWORD
         );
-        let schema_src = "schema Server { host: str; };\n";
+        let schema_src = "schema Server { host: string; };\n";
         let schema_tokens = decode_semantic_tokens(schema_src);
         assert_eq!(
             find_tok(&schema_tokens, "schema", schema_src)
@@ -3980,8 +3257,8 @@ mod tests {
     }
 
     #[test]
-    fn semantic_tokens_schema_section_name_classified_as_type() {
-        let src = "schema Container { x?: str; };\n";
+    fn semantic_tokens_schema_struct_name_classified_as_type() {
+        let src = "schema Container { x: Option<string>; };\n";
         let tokens = decode_semantic_tokens(src);
         let tok = find_tok(&tokens, "Container", src).expect("Container not found");
         assert_eq!(tok.token_type, TT_TYPE);
@@ -3993,16 +3270,65 @@ mod tests {
         Resolver::new().resolve(&prog, &[]).expect("resolve")
     }
 
+    /// Regression, modeled on a real-world repro (`base.spar` selectively
+    /// importing `get` from `std/http`, whose body calls the module-private
+    /// `request` helper): a selective import's requested function can call a
+    /// private helper in its own module. That helper travels with it into
+    /// the importing file's own compiled `SymbolTable` under its
+    /// `loader_scope::isolate` mangled name (`sparModule<hash>Helper`) since
+    /// it was never itself requested — see `splice_selective`'s "Functions
+    /// the spliced body calls travel with it" step. That mangled name must
+    /// never reach a user-facing completion list — see
+    /// `is_internal_dependency_name`.
     #[test]
-    fn section_double_colon_completion_resolves_registered_fields() {
-        let src = "[MainCont]{\n    padding: int = 1;\n    margin: int = 2;\n};\n";
+    fn function_completion_items_excludes_leaked_import_dependency_names() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("net.spar"),
+            concat!(
+                "fn helper(x: int) -> int { return x + 1; };\n",
+                "fn publicFn(x: int) -> int { return helper(x: x); };\n",
+            ),
+        )
+        .unwrap();
+        let main_path = dir.path().join("main.spar");
+        let source = "use mod net::{ publicFn };\n";
+        let state = SparLanguageServer::analyze_path(source, &main_path);
+        assert!(state.diagnostics().is_empty(), "{:?}", state.diagnostics());
+        let symbols = state.effective_symbols().expect("symbols");
+        assert!(
+            symbols.functions.keys().any(|name| is_internal_dependency_name(name)),
+            "expected this fixture to still exercise a leaked dependency name; \
+             functions: {:?}",
+            symbols.functions.keys().collect::<Vec<_>>()
+        );
+        let items = function_completion_items(&symbols.functions, false);
+        assert!(
+            items.iter().all(|item| !is_internal_dependency_name(&item.label)),
+            "{:?}",
+            items.iter().map(|item| &item.label).collect::<Vec<_>>()
+        );
+        assert!(items.iter().any(|item| item.label == "publicFn"), "{:?}", items);
+    }
+
+    #[test]
+    fn is_internal_dependency_name_matches_isolate_prefixes() {
+        assert!(is_internal_dependency_name("sparModulee235b8b90a693d83Request"));
+        assert!(is_internal_dependency_name("SparModulee235b8b90a693d83HttpClient"));
+        assert!(!is_internal_dependency_name("get"));
+        assert!(!is_internal_dependency_name("HttpResponse"));
+    }
+
+    #[test]
+    fn struct_double_colon_completion_resolves_registered_fields() {
+        let src = "struct MainCont {\n    padding: int = 1;\n    margin: int = 2;\n};\n";
         let symbols = resolve_src(src);
         let path = vec!["MainCont".to_string()];
-        let section = symbols
-            .sections
+        let struct_entry = symbols
+            .structs
             .get(&path)
-            .expect("MainCont section must be registered");
-        let items = section_field_completions(&symbols, &path, section);
+            .expect("MainCont struct must be registered");
+        let items = struct_field_completions(&symbols, &path, struct_entry);
         assert_eq!(items.len(), 2);
         assert!(items.iter().any(|item| item.label == "padding"));
         assert!(items.iter().any(|item| item.label == "margin"));
@@ -4010,50 +3336,28 @@ mod tests {
 
     #[test]
     fn resolve_field_type_display_resolves_top_level_inferred_field() {
-        let src = concat!(
-            "type [Human]{ name: str; age: int; };\n",
-            "[Man] -> Human {\n",
-            "    name: \"John\";\n",
-            "    age: 29;\n",
-            "};\n",
-        );
+        let src = "struct Man { name: string = \"John\"; age: int = 29; };";
         let symbols = resolve_src(src);
         let path = vec!["Man".to_string()];
-        assert_eq!(resolve_field_type_display(&symbols, &path, "name"), "str");
+        assert_eq!(resolve_field_type_display(&symbols, &path, "name"), "string");
         assert_eq!(resolve_field_type_display(&symbols, &path, "age"), "int");
     }
 
     #[test]
     fn resolve_field_type_display_resolves_nested_inferred_field() {
-        let src = concat!(
-            "type [EnvironmentType]{ nodeEnv: str; port: str; };\n",
-            "type [ServiceType]{ image: str; environment: EnvironmentType; };\n",
-            "[Api] -> ServiceType {\n",
-            "    image: \"my-api\";\n",
-            "    environment: {\n",
-            "        nodeEnv: \"production\";\n",
-            "        port: \"3000\";\n",
-            "    };\n",
-            "};\n",
-        );
+        let src = "struct EnvironmentType { nodeEnv: string; port: string; }; struct Api { environment: EnvironmentType = EnvironmentType(nodeEnv: \"production\", port: \"3000\"); };";
         let symbols = resolve_src(src);
         let path = vec!["Api".to_string(), "environment".to_string()];
         assert_eq!(
             resolve_field_type_display(&symbols, &path, "nodeEnv"),
-            "str"
+            "string"
         );
-        assert_eq!(resolve_field_type_display(&symbols, &path, "port"), "str");
+        assert_eq!(resolve_field_type_display(&symbols, &path, "port"), "string");
     }
 
     #[test]
     fn resolve_field_type_display_named_shape_shows_type_name() {
-        let src = concat!(
-            "type [Border]{ width: int; };\n",
-            "type [Decoration]{ border: Border; };\n",
-            "[Style] -> Decoration {\n",
-            "    border: { width: 2; };\n",
-            "};\n",
-        );
+        let src = "struct Border { width: int; }; struct Style { border: Border = Border(width: 2); };";
         let symbols = resolve_src(src);
         let path = vec!["Style".to_string()];
         assert_eq!(
@@ -4065,7 +3369,7 @@ mod tests {
     #[test]
     fn phase0_keywords_are_completed() {
         let labels: Vec<String> = keyword_items().into_iter().map(|item| item.label).collect();
-        for keyword in ["mut", "break", "continue"] {
+        for keyword in ["mut", "break", "continue", "while", "loop", "const"] {
             assert!(
                 labels.iter().any(|label| label == keyword),
                 "missing {keyword}"
@@ -4095,22 +3399,42 @@ mod tests {
     }
 
     #[test]
+    fn while_and_loop_keywords_and_conditions_receive_semantic_tokens() {
+        let src = concat!(
+            "function main() -> int {\n",
+            "    var mut count: int = 0;\n",
+            "    while count < 3 { count = count + 1; }\n",
+            "    loop { break; }\n",
+            "    return count;\n",
+            "};\n",
+        );
+        let tokens = decode_semantic_tokens(src);
+        assert_eq!(find_tok(&tokens, "while", src).unwrap().token_type, TT_KEYWORD);
+        assert_eq!(find_tok(&tokens, "loop", src).unwrap().token_type, TT_KEYWORD);
+        // the condition's `count` is a variable reference, not left untokenised
+        let line2: Vec<_> = tokens.iter().filter(|t| t.line == 2).collect();
+        assert!(line2.iter().any(|t| t.token_type == TT_VARIABLE), "no variable token on the while line");
+    }
+
+    #[test]
     fn config_command_field_and_contextual_shell_names_have_no_diagnostics() {
+        // Struct type bindings (`struct X: Y { field = value; };`) were
+        // removed — construct directly via `Name(field: value)` instead.
         let src = r#"
-type AliasConfig {
-    name: str;
-    command: List<str>;
+struct AliasConfig {
+    name: string;
+    command: List<string>;
 };
-type Tool {
-    command: str;
-    exec: str;
-    shell: str;
+struct Tool {
+    command: string;
+    exec: string;
+    shell: string;
 };
-var command: str = "run";
-var exec: str = command;
-var shell: str = exec;
-var alias: AliasConfig = { name: "ll"; command: ["eza", "--icons"]; };
-var tool: Tool = { command: command; exec: exec; shell: shell; };
+var command: string = "run";
+var exec: string = command;
+var shell: string = exec;
+var alias: AliasConfig = AliasConfig(name: "ll", command: ["eza", "--icons"]);
+var tool: Tool = Tool(command: command, exec: exec, shell: shell);
 "#;
         let state = SparLanguageServer::analyze(src, std::path::Path::new("."));
         assert!(
@@ -4122,14 +3446,14 @@ var tool: Tool = { command: command; exec: exec; shell: shell; };
 
     #[test]
     fn analyzes_native_shell_with_nested_loops_if_and_command_substitution() {
-        let src = r#"function main() -> shell {
-    var files: List<str> = ["one", "two"];
-    return shell {
+        let src = r#"function main() -> __shell {
+    var files: List<string> = ["one", "two"];
+    return __shell {
         var mut count: int = 0;
         for outer in files {
             for file in files {
                 if file == "one" {
-                    var label: str = $(printf "%s" "${file}");
+                    var label: string = $(printf "%s" "${file}");
                     echo "${outer}:${label}";
                     count += 1;
                 } else {
@@ -4159,9 +3483,9 @@ var tool: Tool = { command: command; exec: exec; shell: shell; };
         let temp = tempfile::tempdir().unwrap();
         let src = temp.path().join("src");
         std::fs::create_dir_all(&src).unwrap();
-        std::fs::write(temp.path().join("spar.package.spar"), "[Package]{};").unwrap();
+        std::fs::write(temp.path().join("SparManifest.spar"), "var sparConfig: Record = { name: \"app\"; version: \"1.0.0\"; kind: \"application\"; };").unwrap();
         spar::package::Lockfile::default()
-            .write_atomically(&temp.path().join("spar.package.lock.spar"))
+            .write_atomically(&temp.path().join("SparLock.spar"))
             .unwrap();
         let options = SparLanguageServer::compile_options(&src);
         assert!(options.locator.is_some());
@@ -4170,10 +3494,10 @@ var tool: Tool = { command: command; exec: exec; shell: shell; };
     #[test]
     fn lsp_analysis_preloads_manifest_schema_from_document_path() {
         let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("spar.package.spar");
+        let path = temp.path().join("SparManifest.spar");
         let state = SparLanguageServer::analyze_path(
             concat!(
-                "[Package] -> SparPackage {\n",
+                "var sparConfig: Record = {\n",
                 "    version: \"1.0.0\";\n",
                 "    kind: \"application\";\n",
                 "};\n",
@@ -4194,9 +3518,139 @@ var tool: Tool = { command: command; exec: exec; shell: shell; };
     }
 
     #[test]
+    fn native_interface_resolves_opaque_types_without_loading_binary() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("native")).unwrap();
+        std::fs::write(root.join("SparManifest.spar"), concat!(
+            "var sparConfig: Record = { name: \"probe\"; version: \"0.1.0\"; kind: \"library\";\n",
+            "native: { module: \"nativeProbe\"; abi: \"spar-native-1\"; interface: \"native/interface.json\"; }; };\n",
+        )).unwrap();
+        std::fs::write(root.join("native/interface.json"), r#"{
+            "format_version": 1,
+            "module": "nativeProbe",
+            "types": ["ProbeHandle"],
+            "functions": [{"name":"open","params":[],"ret":"ProbeHandle"}]
+        }"#).unwrap();
+        let source = "use mod nativeProbe;\nfn open() -> ProbeHandle { return nativeProbe.open(); };\n";
+        let state = SparLanguageServer::analyze_path(source, &root.join("src/lib.spar"));
+        assert!(state.errors.is_empty(), "{:?}", state.errors);
+        let symbols = state.symbols.as_ref().expect("native symbols");
+        let items = member_completion_items("nativeProbe.", "nativeProbe.".len(), symbols).unwrap();
+        assert!(items.iter().any(|item| item.label == "open" && item.detail.as_deref() == Some("() -> ProbeHandle")));
+        let call = "nativeProbe.open()";
+        assert_eq!(native_function_hover_at(call, call.find("open").unwrap() + 2, "open", symbols).as_deref(),
+            Some("```spar\nnativeProbe.open() -> ProbeHandle\n```"));
+    }
+
+    #[test]
+    fn broken_native_interface_is_reported_by_language_server() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("SparManifest.spar"),
+            "var sparConfig: Record = { name: \"probe\"; version: \"0.1.0\"; kind: \"library\"; native: { module: \"nativeProbe\"; abi: \"spar-native-1\"; interface: \"native/missing.json\"; }; };\n").unwrap();
+        let state = SparLanguageServer::analyze_path("fn main() -> int { return 0; };", &root.join("src/lib.spar"));
+        assert!(state.errors.iter().any(|e| e.to_string().contains("native interface")), "{:?}", state.errors);
+    }
+
+    #[test]
+    fn transitive_package_native_types_resolve_from_static_interface() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("tcp/src")).unwrap();
+        std::fs::create_dir_all(root.join("tcp/native")).unwrap();
+        std::fs::write(root.join("SparManifest.spar"),
+            "var sparConfig: Record = { name: \"app\"; version: \"0.1.0\"; kind: \"application\"; dependencies: { tcp: \"path:tcp\"; }; };\n").unwrap();
+        std::fs::write(root.join("tcp/SparManifest.spar"),
+            "var sparConfig: Record = { name: \"tcp\"; version: \"0.1.0\"; kind: \"library\"; native: { module: \"nativeProbe\"; abi: \"spar-native-1\"; interface: \"native/interface.json\"; }; };\n").unwrap();
+        std::fs::write(root.join("tcp/native/interface.json"), r#"{
+            "format_version":1,"module":"nativeProbe","types":["ProbeHandle"],
+            "functions":[{"name":"open","params":[],"ret":"ProbeHandle"}]
+        }"#).unwrap();
+        std::fs::write(root.join("tcp/src/lib.spar"),
+            "use mod nativeProbe;\nfn open() -> ProbeHandle { return nativeProbe.open(); };\n").unwrap();
+        let mut lock = spar::package::Lockfile::default();
+        lock.root.insert("tcp".into(), "tcp@0.1.0".into());
+        lock.packages.insert("tcp@0.1.0".into(), spar::package::LockedPackage {
+            name: "tcp".into(), version: "0.1.0".into(),
+            source: spar::package::LockedSource::Path { path: root.join("tcp").to_string_lossy().into_owned() },
+            integrity: None, entry: "src/lib.spar".into(), dependencies: Default::default(),
+        });
+        lock.write_atomically(&root.join("SparLock.spar")).unwrap();
+        let source = "use pkg tcp::{ open };\nfn main() -> ProbeHandle { return open(); };\n";
+        let state = SparLanguageServer::analyze_path(source, &root.join("src/main.spar"));
+        assert!(state.errors.is_empty(), "{:?}", state.errors);
+    }
+
+    #[test]
+    fn native_manifest_completion_uses_camel_case_targets() {
+        let source = "var sparConfig: Record = {\n    native: {\n        \n    };\n};\n";
+        let items = package_metadata_completion_items(
+            std::path::Path::new("SparManifest.spar"), source, source.find("        \n").unwrap() + 8,
+        ).unwrap();
+        assert!(items.iter().any(|item| item.label == "linuxX8664Gnu"));
+        assert!(items.iter().any(|item| item.label == "interface"));
+        assert!(!items.iter().any(|item| item.label.contains('_')));
+    }
+
+    #[test]
+    fn manifest_runtime_errors_are_diagnostics() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("SparManifest.spar");
+        let base = "var sparConfig: Record = {\n    name: \"a\";\n    version: \"1.0.0\";\n    kind: \"application\";\n";
+        let errors = |runtime: &str| {
+            SparLanguageServer::analyze_path(&format!("{base}    runtime: {{\n{runtime}    }};\n}};\n"), &path)
+                .errors
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert!(errors("        turbo: true;\n").contains("unknown runtime setting 'turbo'"));
+        assert!(errors("        jit: \"no\";\n").contains("expects true/false"));
+        assert!(errors("        asyncWorkers: 0;\n").contains("positive integer"));
+        let ok = errors("        jit: false;\n        asyncWorkers: 4;\n");
+        assert!(!ok.contains("Runtime"), "{ok}");
+    }
+
+    #[test]
+    fn manifest_runtime_completion_hover_and_values() {
+        let path = std::path::Path::new("SparManifest.spar");
+        let source = "var sparConfig: Record = {\n    runtime: {\n        \n    };\n};\n";
+        let fields = package_metadata_completion_items(path, source, source.find("        \n").unwrap() + 8)
+            .expect("runtime key completion");
+        for label in ["vm", "bytecode", "jit", "native", "nativeDebug", "asyncWorkers", "nativeModules"] {
+            assert!(fields.iter().any(|i| i.label == label), "missing {label}");
+        }
+        let source = "var sparConfig: Record = {\n    runtime: {\n        jit: ;\n    };\n};\n";
+        let offset = source.find("jit: ;").unwrap() + "jit: ".len();
+        let values = package_metadata_completion_items(path, source, offset).expect("bool values");
+        assert_eq!(
+            values.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(),
+            ["true", "false"]
+        );
+        // already-set keys are not offered again
+        let source = "var sparConfig: Record = {\n    runtime: {\n        jit: false;\n        \n    };\n};\n";
+        let offset = source.rfind("    ").unwrap() + 4;
+        let fields = package_metadata_completion_items(path, source, offset).unwrap();
+        assert!(!fields.iter().any(|i| i.label == "jit"));
+        // hover on the key documents it and names the env var
+        let source = "var sparConfig: Record = {\n    runtime: {\n        asyncWorkers: 2;\n    };\n};\n";
+        let offset = source.find("asyncWorkers").unwrap() + 3;
+        let text = runtime_key_hover_at(path, source, offset).expect("hover");
+        assert!(text.contains("SPAR_ASYNC_WORKERS") && text.contains("--runtime asyncWorkers="), "{text}");
+        // not on the value
+        let offset = source.find("2;").unwrap();
+        assert!(runtime_key_hover_at(path, source, offset).is_none());
+    }
+
+    #[test]
     fn manifest_completion_offers_fields_and_kind_values() {
-        let path = std::path::Path::new("spar.package.spar");
-        let source = "[Package] -> SparPackage {\n    \n};\n";
+        let path = std::path::Path::new("SparManifest.spar");
+        let source = "var sparConfig: Record = {\n    \n};\n";
         let fields =
             package_metadata_completion_items(path, source, source.find("    ").unwrap() + 4)
                 .expect("package field completion");
@@ -4207,7 +3661,7 @@ var tool: Tool = { command: command; exec: exec; shell: shell; };
             );
         }
 
-        let source = "[Package] -> SparPackage {\n    kind: \"\";\n};\n";
+        let source = "var sparConfig: Record = {\n    kind: \"\";\n};\n";
         let offset = source.find("\"\"").unwrap() + 1;
         let values = package_metadata_completion_items(path, source, offset)
             .expect("package kind completion");
@@ -4221,8 +3675,22 @@ var tool: Tool = { command: command; exec: exec; shell: shell; };
     }
 
     #[test]
+    fn record_manifest_completion_uses_compiler_schema_and_env_options() {
+        let path = std::path::Path::new("SparManifest.spar");
+        let source = "var sparConfig: Record = {\n    \n};\n";
+        let fields = package_metadata_completion_items(path, source, source.find("    ").unwrap() + 4).unwrap();
+        for field in spar::package::metadata::MANIFEST_FIELDS {
+            assert!(fields.iter().any(|item| item.label == field.name), "{}", field.name);
+        }
+        let source = "var sparConfig: Record = {\n    env: { PORT: getEnvOr(\n    };\n};\n";
+        let options = package_metadata_completion_items(path, source, source.find("getEnvOr(").unwrap() + "getEnvOr(".len()).unwrap();
+        assert!(options.iter().any(|item| item.label == "key"));
+        assert!(options.iter().any(|item| item.label == "fallback"));
+    }
+
+    #[test]
     fn semantic_tokens_classify_pkg_as_a_keyword() {
-        let src = "import pkg { println } from \"std\";\n";
+        let src = "use pkg std::{ println };\n";
         let tokens = decode_semantic_tokens(src);
         assert_eq!(
             find_tok(&tokens, "pkg", src).unwrap().token_type,
@@ -4236,15 +3704,38 @@ var tool: Tool = { command: command; exec: exec; shell: shell; };
         let helper = temp.path().join("helper.spar");
         std::fs::write(&helper, "function answer() -> int { return 42; };\n").unwrap();
         let source =
-            "import { answer } from \"./helper\";\nfunction main() -> int { return answer(); };\n";
+            "use mod helper::{ answer };\nfunction main() -> int { return answer(); };\n";
         let main = temp.path().join("main.spar");
         let uri = Url::from_file_path(&main).unwrap();
         let state = SparLanguageServer::analyze_path(source, &main);
         assert!(state.diagnostics().is_empty(), "{:?}", state.diagnostics());
-        assert_eq!(state.spliced_import_paths.get("./helper"), Some(&helper));
+        assert_eq!(state.spliced_import_paths.get("helper"), Some(&helper));
         let location =
             definition_at(&uri, &state, word_pos(source, "answer", 1)).expect("definition");
         assert_eq!(location.uri, Url::from_file_path(&helper).unwrap());
+    }
+
+    #[test]
+    fn lsp_uses_compiler_roots_for_nested_local_modules() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::create_dir_all(root.join("src/controllers")).unwrap();
+        std::fs::create_dir_all(root.join("shared")).unwrap();
+        std::fs::write(root.join("SparManifest.spar"),
+            "var sparConfig: Record = { name: \"app\"; version: \"1.0.0\"; kind: \"application\"; };"
+        ).unwrap();
+        std::fs::write(root.join("src/controllers/db.spar"), "function value() -> int { return 1; };").unwrap();
+        std::fs::write(root.join("shared/config.spar"), "function value() -> int { return 2; };").unwrap();
+        let main = root.join("src/main.spar");
+        let source = "use mod controllers::db; use mod app::shared::config; function main() -> int { return db::value() + config::value(); };";
+        let state = SparLanguageServer::analyze_path(source, &main);
+        assert!(state.diagnostics().is_empty(), "{:?}", state.diagnostics());
+        assert_eq!(state.import_paths.get("db"), Some(&root.join("src/controllers/db.spar")));
+        assert_eq!(state.import_paths.get("config"), Some(&root.join("shared/config.spar")));
+        let local = import_path_completion_items(&root.join("src"), "controllers::d", false);
+        assert!(local.iter().any(|item| item.label.contains("controllers::db")));
+        let app = import_path_completion_items(&root.join("src"), "app::shared::c", false);
+        assert!(app.iter().any(|item| item.label.contains("app::shared::config")));
     }
 
     #[test]
@@ -4252,8 +3743,8 @@ var tool: Tool = { command: command; exec: exec; shell: shell; };
         let temp = tempfile::tempdir().unwrap();
         let main = temp.path().join("main.spar");
         let source = concat!(
-            "import pkg { readText } from \"std/fs\";\n",
-            "function main() -> int { var value: str = readText(path: \"missing\"); return len(value: value); };\n",
+            "use pkg std::fs::{ readText };\n",
+            "function main() -> int { var value: string = readText(path: \"missing\"); return len(value: value); };\n",
         );
         let uri = Url::from_file_path(&main).unwrap();
         let state = SparLanguageServer::analyze_path(source, &main);
@@ -4291,22 +3782,22 @@ var tool: Tool = { command: command; exec: exec; shell: shell; };
         std::fs::write(
             root.join(spar::package::PACKAGE_MANIFEST_FILE),
             concat!(
-                "struct Package: SparPackage { name = \"app\"; version = \"0.1.0\"; kind = \"application\"; entry = \"src/main.spar\"; };\n",
-                "struct Dependencies { toolkit: str = \"path:./toolkit\"; };\n",
+                "struct Package { name = \"app\"; version = \"0.1.0\"; kind = \"application\"; entry = \"src/main.spar\"; };\n",
+                "struct Dependencies { toolkit: string = \"path:./toolkit\"; };\n",
             ),
         )
         .unwrap();
         std::fs::write(
             toolkit_src.join("lib.spar"),
             concat!(
-                "import pkg { red } from \"colors\";\n",
-                "function color() -> str { return red(); };\n",
+                "use pkg colors::{ red };\n",
+                "function color() -> string { return red(); };\n",
             ),
         )
         .unwrap();
         std::fs::write(
             colors_src.join("lib.spar"),
-            "function red() -> str { return \"#f00\"; };\n",
+            "function red() -> string { return \"#f00\"; };\n",
         )
         .unwrap();
 
@@ -4345,8 +3836,8 @@ var tool: Tool = { command: command; exec: exec; shell: shell; };
 
         let main = src.join("main.spar");
         let source = concat!(
-            "import pkg { color } from \"toolkit\";\n",
-            "function main() -> int { var value: str = color(); return len(value: value); };\n",
+            "use pkg toolkit::{ color };\n",
+            "function main() -> int { var value: string = color(); return len(value: value); };\n",
         );
         let uri = Url::from_file_path(&main).unwrap();
         let state = SparLanguageServer::analyze_path(source, &main);
@@ -4368,8 +3859,8 @@ var tool: Tool = { command: command; exec: exec; shell: shell; };
         let temp = tempfile::tempdir().unwrap();
         let main = temp.path().join("main.spar");
         let source = concat!(
-            "struct App { name: str = \"demo\"; };\n",
-            "function main() -> int { println(message: App.name); return len(value: App.name); };\n",
+            "struct App { name: string = \"demo\"; };\n",
+            "function main() -> int { var app: App = App(); println(value: app.name); return len(value: app.name); };\n",
         );
         let state = SparLanguageServer::analyze_path(source, &main);
         assert!(
@@ -4383,7 +3874,7 @@ var tool: Tool = { command: command; exec: exec; shell: shell; };
     fn lsp_namespace_std_import_populates_import_symbols_for_hover_and_completion() {
         let temp = tempfile::tempdir().unwrap();
         let main = temp.path().join("main.spar");
-        let source = "import pkg \"std/fs\" as fs;\nfunction main() -> int { var text: str = fs::readText(path: \"x\"); return 0; };\n";
+        let source = "use pkg std::fs as fs;\nfunction main() -> int { var text: string = fs::readText(path: \"x\"); return 0; };\n";
         let state = SparLanguageServer::analyze_path(source, &main);
         assert!(state.diagnostics().is_empty(), "{:?}", state.diagnostics());
         let symbols = state
@@ -4399,7 +3890,7 @@ var tool: Tool = { command: command; exec: exec; shell: shell; };
 
     #[test]
     fn decoder_completion_offers_native_and_scoc_names() {
-        let source = "shell { df | from ";
+        let source = "__shell { df | from ";
         let items = decoder_completion_items(source, source.len()).expect("decoder completion");
         let labels = items
             .iter()
@@ -4416,7 +3907,7 @@ var tool: Tool = { command: command; exec: exec; shell: shell; };
 
     #[test]
     fn decoder_completion_scoc_namespace_includes_streaming_aliases() {
-        let source = "shell { ping 1.1.1.1 | from scoc::";
+        let source = "__shell { ping 1.1.1.1 | from scoc::";
         let items = decoder_completion_items(source, source.len()).expect("SCOC completion");
         let labels = items
             .iter()
@@ -4436,7 +3927,7 @@ var tool: Tool = { command: command; exec: exec; shell: shell; };
 
     #[test]
     fn decoder_completion_codec_namespace_includes_native_aliases() {
-        let source = "shell { cat x | from codec::";
+        let source = "__shell { cat x | from codec::";
         let items = decoder_completion_items(source, source.len()).expect("codec completion");
         let labels = items
             .iter()
@@ -4454,7 +3945,7 @@ var tool: Tool = { command: command; exec: exec; shell: shell; };
 
     #[test]
     fn decoder_completion_custom_namespace_is_recognized_but_empty() {
-        let source = "shell { cat x | from custom::";
+        let source = "__shell { cat x | from custom::";
         let items =
             decoder_completion_items(source, source.len()).expect("custom completion context");
         assert!(
@@ -4465,7 +3956,7 @@ var tool: Tool = { command: command; exec: exec; shell: shell; };
 
     #[test]
     fn decoder_option_completion_is_capability_aware() {
-        let source = "shell { df | from df(";
+        let source = "__shell { df | from df(";
         let items = decoder_completion_items(source, source.len()).expect("df options");
         let labels = items
             .iter()
@@ -4475,7 +3966,7 @@ var tool: Tool = { command: command; exec: exec; shell: shell; };
         assert!(labels.contains(&"streaming"), "{labels:?}");
         assert!(!labels.contains(&"ignoreErrors"), "{labels:?}");
 
-        let source = "shell { ping 1.1.1.1 | from ping(";
+        let source = "__shell { ping 1.1.1.1 | from ping(";
         let items = decoder_completion_items(source, source.len()).expect("ping options");
         let labels = items
             .iter()
@@ -4488,7 +3979,7 @@ var tool: Tool = { command: command; exec: exec; shell: shell; };
 
     #[test]
     fn decoder_option_completion_does_not_repeat_used_options() {
-        let source = "shell { ping 1.1.1.1 | from ping(raw: true, ";
+        let source = "__shell { ping 1.1.1.1 | from ping(raw: true, ";
         let items = decoder_completion_items(source, source.len()).expect("remaining ping options");
         let labels = items
             .iter()
@@ -4501,7 +3992,7 @@ var tool: Tool = { command: command; exec: exec; shell: shell; };
 
     #[test]
     fn decoder_hover_describes_scoc_parser_and_alias() {
-        let source = "shell { df | from df }";
+        let source = "__shell { df | from df }";
         let offset = source.rfind("df").unwrap();
         let hover = decoder_hover_at(source, offset).expect("df decoder hover");
         assert!(hover.contains("SCOC command-output parser"), "{hover}");
@@ -4511,7 +4002,7 @@ var tool: Tool = { command: command; exec: exec; shell: shell; };
         assert!(hover.contains("Raw mode: yes"), "{hover}");
         assert!(hover.contains("Streaming: no"), "{hover}");
 
-        let source = "shell { ping 1.1.1.1 | from scoc::ping-s }";
+        let source = "__shell { ping 1.1.1.1 | from scoc::ping-s }";
         let offset = source.rfind("ping-s").unwrap();
         let hover = decoder_hover_at(source, offset).expect("ping-s alias hover");
         assert!(hover.contains("compatibility alias for `ping`"), "{hover}");
@@ -4524,19 +4015,19 @@ var tool: Tool = { command: command; exec: exec; shell: shell; };
 
         let cases = [
             (
-                "function main() -> shell { return shell { printf x | from does-not-exist; }; };",
+                "function main() -> __shell { return __shell { printf x | from does-not-exist; }; };",
                 "unknown SCOC parser `does-not-exist`",
             ),
             (
-                "function main() -> shell { return shell { printf x | from df(nope: true); }; };",
+                "function main() -> __shell { return __shell { printf x | from df(nope: true); }; };",
                 "unknown option `nope`",
             ),
             (
-                "function main() -> shell { return shell { printf x | from df(raw: \"yes\"); }; };",
+                "function main() -> __shell { return __shell { printf x | from df(raw: \"yes\"); }; };",
                 "decoder option `raw` expects bool",
             ),
             (
-                "function main() -> shell { return shell { printf x | from df(streaming: true); }; };",
+                "function main() -> __shell { return __shell { printf x | from df(streaming: true); }; };",
                 "does not support streaming",
             ),
         ];
@@ -4558,7 +4049,7 @@ var tool: Tool = { command: command; exec: exec; shell: shell; };
 
     #[test]
     fn semantic_tokens_classify_decoder_namespace_name_and_option() {
-        let src = "function main() -> shell { return shell { printf x | from scoc::ping(raw: true); }; };\n";
+        let src = "function main() -> __shell { return __shell { printf x | from scoc::ping(raw: true); }; };\n";
         let tokens = decode_semantic_tokens(src);
         assert_eq!(
             find_tok(&tokens, "from", src).unwrap().token_type,
@@ -4576,5 +4067,929 @@ var tool: Tool = { command: command; exec: exec; shell: shell; };
             find_tok(&tokens, "raw", src).unwrap().token_type,
             TT_PROPERTY
         );
+    }
+}
+
+impl SparLanguageServer {
+    pub(crate) async fn hover_raw(&self, params: HoverParams) -> Result<Option<Hover>> {
+        let uri = params.text_document_position_params.text_document.uri;
+        let pos = params.text_document_position_params.position;
+
+        let docs = self.documents.lock().await;
+        let state = match docs.get(&uri) {
+            Some(s) => s,
+            None => return Ok(None),
+        };
+        let decoder_offset = lsp_pos_to_byte_offset(&state.source, pos);
+        if let Some(value) =
+            attribute_intelligence::attribute_hover_at(&state.source, decoder_offset, state.ast.as_ref())
+        {
+            return Ok(Some(Hover {
+                contents: HoverContents::Markup(MarkupContent {
+                    kind: MarkupKind::Markdown,
+                    value,
+                }),
+                range: None,
+            }));
+        }
+        if let Some(value) = uri
+            .to_file_path()
+            .ok()
+            .and_then(|path| runtime_key_hover_at(&path, &state.source, decoder_offset))
+        {
+            return Ok(Some(Hover {
+                contents: HoverContents::Markup(MarkupContent {
+                    kind: MarkupKind::Markdown,
+                    value,
+                }),
+                range: None,
+            }));
+        }
+        if let Some(value) = decoder_hover_at(&state.source, decoder_offset) {
+            return Ok(Some(Hover {
+                contents: HoverContents::Markup(MarkupContent {
+                    kind: MarkupKind::Markdown,
+                    value,
+                }),
+                range: None,
+            }));
+        }
+
+        let symbols = match state.effective_symbols() {
+            Some(s) => s,
+            None => return Ok(None),
+        };
+
+        let word = word_at_position(&state.source, pos);
+        if let Some(value) = native_function_hover_at(
+            &state.source,
+            lsp_pos_to_byte_offset(&state.source, pos),
+            &word,
+            symbols,
+        ) {
+            return Ok(Some(Hover {
+                contents: HoverContents::Markup(MarkupContent { kind: MarkupKind::Markdown, value }),
+                range: None,
+            }));
+        }
+
+        if !word.is_empty() {
+            if let Some(program) = &state.ast {
+                let offset = lsp_pos_to_byte_offset(&state.source, pos);
+                if let Some(value) = task_hover_at_offset(program, &state.source, offset, &word) {
+                    return Ok(Some(Hover {
+                        contents: HoverContents::Markup(MarkupContent {
+                            kind: MarkupKind::Markdown,
+                            value,
+                        }),
+                        range: None,
+                    }));
+                }
+            }
+
+            {
+                let spans = typed_map_for(state);
+                let byte = lsp_pos_to_byte_offset(&state.source, pos);
+                let typed = member_hover(state, symbols, &spans, byte)
+                    .or_else(|| named_argument_hover(state, symbols, &spans, byte));
+                if let Some(value) = typed {
+                    return Ok(Some(Hover {
+                        contents: HoverContents::Markup(MarkupContent { kind: MarkupKind::Markdown, value }),
+                        range: None,
+                    }));
+                }
+            }
+
+            if let Some(value) = local_binding_hover_at(state, pos) {
+                return Ok(Some(Hover {
+                    contents: HoverContents::Markup(MarkupContent {
+                        kind: MarkupKind::Markdown,
+                        value,
+                    }),
+                    range: None,
+                }));
+            }
+
+            let index = self.workspace_index.lock().await;
+            if let Some(value) = indexed_method_hover_at(&uri, state, pos, &index) {
+                return Ok(Some(Hover {
+                    contents: HoverContents::Markup(MarkupContent {
+                        kind: MarkupKind::Markdown,
+                        value,
+                    }),
+                    range: None,
+                }));
+            }
+        }
+
+        // Case 0: import alias hover
+        if !word.is_empty() {
+            let imp_sym = state.effective_import_symbols();
+            if let Some(imported_sym) = imp_sym.get(word.as_str()) {
+                let value = format_import_hover(&word, imported_sym);
+                return Ok(Some(Hover {
+                    contents: HoverContents::Markup(MarkupContent {
+                        kind: MarkupKind::Markdown,
+                        value,
+                    }),
+                    range: None,
+                }));
+            }
+        }
+
+        // Case 0b: word is a struct/field inside an import path (e.g. hover on `Minor` in `base::Minor::port`)
+        if !word.is_empty() {
+            if let Some(prefix) = path_prefix_before_word(&state.source, pos) {
+                let imp_syms = state.effective_import_symbols();
+                if let Some(imported_sym) = imp_syms.get(&prefix[0]) {
+                    if prefix.len() == 1 {
+                        // hovering on struct name: base::[Minor]
+                        let sec_path = vec![word.clone()];
+                        if let Some(struct_entry) = imported_sym.structs.get(&sec_path) {
+                            let value = format_hover_struct(imported_sym, &sec_path, struct_entry, None);
+                            return Ok(Some(Hover {
+                                contents: HoverContents::Markup(MarkupContent {
+                                    kind: MarkupKind::Markdown,
+                                    value,
+                                }),
+                                range: None,
+                            }));
+                        }
+                        // hovering on exported var name: base::[namespace]
+                        if let Some(spar::resolver::GlobalEntry::Var { ty, .. }) =
+                            imported_sym.globals.get(&word)
+                        {
+                            let value = format!(
+                                "```spar\nexport var {}: {}\n```",
+                                word,
+                                format_spar_type(ty)
+                            );
+                            return Ok(Some(Hover {
+                                contents: HoverContents::Markup(MarkupContent {
+                                    kind: MarkupKind::Markdown,
+                                    value,
+                                }),
+                                range: None,
+                            }));
+                        }
+                        // hovering on function name: base::[main]
+                        if let Some(entry) = imported_sym.functions.get(&word) {
+                            if !entry.is_private {
+                                let params = entry
+                                    .params
+                                    .iter()
+                                    .map(|(n, t)| format!("{}: {}", n, format_spar_type(t)))
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                let value = format!(
+                                    "```spar\nfn {}({}) -> {}\n```",
+                                    word,
+                                    params,
+                                    format_spar_type(&entry.ret)
+                                );
+                                return Ok(Some(Hover {
+                                    contents: HoverContents::Markup(MarkupContent {
+                                        kind: MarkupKind::Markdown,
+                                        value,
+                                    }),
+                                    range: None,
+                                }));
+                            }
+                        }
+                    } else {
+                        // hovering on field: base::StructName::[fieldName]
+                        let sec_path = prefix[1..].to_vec();
+                        if let Some(struct_entry) = imported_sym.structs.get(&sec_path) {
+                            if let Some(field) = struct_entry.fields.get(&word) {
+                                let ty_str =
+                                    field.ty.as_ref().map(format_spar_type).unwrap_or_else(|| {
+                                        resolve_field_type_display(imported_sym, &sec_path, &word)
+                                    });
+                                let value = format!("```spar\n{}: {}\n```", word, ty_str);
+                                return Ok(Some(Hover {
+                                    contents: HoverContents::Markup(MarkupContent {
+                                        kind: MarkupKind::Markdown,
+                                        value,
+                                    }),
+                                    range: None,
+                                }));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Case 0c: word is a field in a same-file path like Server::rateLimit::[enabled]
+        if !word.is_empty() {
+            if let Some(prefix) = path_prefix_before_word(&state.source, pos) {
+                let imp_syms = state.effective_import_symbols();
+                if !imp_syms.contains_key(&prefix[0]) {
+                    let prefix_owned: Vec<String> = prefix.to_vec();
+                    if let Some(struct_entry) = symbols.structs.get(&prefix_owned) {
+                        if let Some(field) = struct_entry.fields.get(&word) {
+                            let ty_str =
+                                field.ty.as_ref().map(format_spar_type).unwrap_or_else(|| {
+                                    resolve_field_type_display(symbols, &prefix_owned, &word)
+                                });
+                            let value = format!(
+                                "```spar\n(field) {}: {} in `[{}]`\n```",
+                                word,
+                                ty_str,
+                                prefix_owned.join(".")
+                            );
+                            return Ok(Some(Hover {
+                                contents: HoverContents::Markup(MarkupContent {
+                                    kind: MarkupKind::Markdown,
+                                    value,
+                                }),
+                                range: None,
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Case 1: global variable hover
+        if !word.is_empty() {
+            if let Some(entry) = symbols.globals.get(&word) {
+                let value = format_hover_global(&word, entry, symbols.constants.get(&word));
+                return Ok(Some(Hover {
+                    contents: HoverContents::Markup(MarkupContent {
+                        kind: MarkupKind::Markdown,
+                        value,
+                    }),
+                    range: None,
+                }));
+            }
+        }
+
+        // Case 2: top-level struct name (path == [word])
+        if !word.is_empty() {
+            let top_key = vec![word.clone()];
+            if let Some(struct_entry) = symbols.structs.get(&top_key) {
+                let value = format_hover_struct(symbols, &top_key, struct_entry, Some(&state.source));
+                return Ok(Some(Hover {
+                    contents: HoverContents::Markup(MarkupContent {
+                        kind: MarkupKind::Markdown,
+                        value,
+                    }),
+                    range: None,
+                }));
+            }
+        }
+
+        // Case 3: nested struct — word matches a non-first segment of any path
+        if !word.is_empty() {
+            for (path, struct_entry) in &symbols.structs {
+                if path.len() > 1
+                    && path.last().map(|s| s.as_str()) == Some(word.as_str())
+                    && !is_internal_dependency_name(&path[0])
+                {
+                    let value = format_hover_struct(symbols, path, struct_entry, Some(&state.source));
+                    return Ok(Some(Hover {
+                        contents: HoverContents::Markup(MarkupContent {
+                            kind: MarkupKind::Markdown,
+                            value,
+                        }),
+                        range: None,
+                    }));
+                }
+            }
+        }
+
+        // Case 4: struct field — word matches a field name in the struct the
+        // cursor is textually inside. Deliberately does NOT fall back to an
+        // ambiguous scan across every struct sharing that field name here —
+        // more precise mechanisms (function/type/enum names, then type-checker
+        // expression inference) get a chance first; seeing the wrong struct's
+        // field type is worse than briefly falling through. The ambiguous
+        // fallback still runs, as an actual last resort, right before `Ok(None)`.
+        if !word.is_empty() {
+            let offset = lsp_pos_to_byte_offset(&state.source, pos);
+            // Find the innermost struct whose span contains the cursor.
+            let containing_path: Option<Vec<String>> = state.ast.as_ref().and_then(|prog| {
+                use spar::ast::TopLevelItem;
+                prog.items
+                    .iter()
+                    .filter_map(|item| {
+                        if let TopLevelItem::Struct(sd) = item {
+                            if sd.span.start <= offset && offset <= sd.span.end {
+                                Some(vec![sd.name.clone()])
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    })
+                    .next_back() // innermost (last) enclosing struct
+            });
+
+            let field_hover = containing_path.as_ref().and_then(|path| {
+                symbols
+                    .structs
+                    .get(path)
+                    .and_then(|sec| sec.fields.get(&word).map(|field| (path.clone(), field)))
+            });
+
+            if let Some((path, field)) = field_hover {
+                let ty_str = field
+                    .ty
+                    .as_ref()
+                    .map(format_spar_type)
+                    .unwrap_or_else(|| resolve_field_type_display(symbols, &path, &word));
+                let value = format!(
+                    "```spar\n(field) {}: {} in `[{}]`\n```",
+                    word,
+                    ty_str,
+                    path.join(".")
+                );
+                return Ok(Some(Hover {
+                    contents: HoverContents::Markup(MarkupContent {
+                        kind: MarkupKind::Markdown,
+                        value,
+                    }),
+                    range: None,
+                }));
+            }
+        }
+
+        // Case 5: user-defined function
+        if !word.is_empty() {
+            if let Some(entry) = symbols.functions.get(&word) {
+                let value = format_hover_function(&word, entry, Some(&state.source));
+                return Ok(Some(Hover {
+                    contents: HoverContents::Markup(MarkupContent {
+                        kind: MarkupKind::Markdown,
+                        value,
+                    }),
+                    range: None,
+                }));
+            }
+        }
+
+        // Case 5b/5c/5d: `struct Name { ... }`, `enum Name { ... }` (bare or
+        // `Name::Variant`), and `functionGroup Name { ... }` (bare or
+        // `Name::member`) declarations/references.
+        if !word.is_empty() {
+            if let Some(value) = hover_type_enum_group(symbols, &state.source, pos, &word) {
+                return Ok(Some(Hover {
+                    contents: HoverContents::Markup(MarkupContent {
+                        kind: MarkupKind::Markdown,
+                        value,
+                    }),
+                    range: None,
+                }));
+            }
+        }
+
+        // Case 6: `if` keyword — report branch presence from AST
+        if word == "if" {
+            if let Some(ast) = &state.ast {
+                let offset = lsp_pos_to_byte_offset(&state.source, pos);
+                let has_else = find_if_at_offset(ast, offset).unwrap_or(false);
+                let desc = if has_else {
+                    "then + else branches"
+                } else {
+                    "then only (no else)"
+                };
+                let value = format!("```spar\nif/else — {}\n```", desc);
+                return Ok(Some(Hover {
+                    contents: HoverContents::Markup(MarkupContent {
+                        kind: MarkupKind::Markdown,
+                        value,
+                    }),
+                    range: None,
+                }));
+            }
+        }
+
+        // Case 7: `for` keyword — list comprehension
+        if word == "for" {
+            let value = "```spar\nfor x in list { expr } — list comprehension\n```".to_string();
+            return Ok(Some(Hover {
+                contents: HoverContents::Markup(MarkupContent {
+                    kind: MarkupKind::Markdown,
+                    value,
+                }),
+                range: None,
+            }));
+        }
+
+        // Case 8: any expression whose type the typechecker can infer.
+        if let Some(ast) = &state.ast {
+            let offset = lsp_pos_to_byte_offset(&state.source, pos);
+            if let Some(expr) = find_expression_at_offset(ast, offset) {
+                if let Some(ty) = TypeChecker::infer_expression(expr, symbols) {
+                    let value = format!("```spar\n(expression): {}\n```", format_spar_type(&ty));
+                    return Ok(Some(Hover {
+                        contents: HoverContents::Markup(MarkupContent {
+                            kind: MarkupKind::Markdown,
+                            value,
+                        }),
+                        range: None,
+                    }));
+                }
+            }
+        }
+
+        // Case 9: index expression — find `[...]` at cursor and return element type
+        if let Some(ast) = &state.ast {
+            let offset = lsp_pos_to_byte_offset(&state.source, pos);
+            if let Some(elem_ty) = find_index_elem_type_at_offset(ast, symbols, offset) {
+                let value = format!("```spar\n: {}\n```", format_spar_type(&elem_ty));
+                return Ok(Some(Hover {
+                    contents: HoverContents::Markup(MarkupContent {
+                        kind: MarkupKind::Markdown,
+                        value,
+                    }),
+                    range: None,
+                }));
+            }
+        }
+
+        // Case 10 (last resort): a field name matching some struct, anywhere
+        // in the program, when nothing more precise recognized the cursor.
+        // Ambiguous when multiple structs share a field name — kept as the
+        // lowest-priority fallback rather than deleted outright, since a
+        // possibly-wrong struct beats no hover at all.
+        if !word.is_empty() {
+            if let Some((path, field)) = symbols
+                .structs
+                .iter()
+                .find_map(|(path, sec)| sec.fields.get(&word).map(|field| (path.clone(), field)))
+            {
+                let ty_str = field
+                    .ty
+                    .as_ref()
+                    .map(format_spar_type)
+                    .unwrap_or_else(|| resolve_field_type_display(symbols, &path, &word));
+                let value = format!(
+                    "```spar\n(field) {}: {} in `[{}]`\n```",
+                    word,
+                    ty_str,
+                    path.join(".")
+                );
+                return Ok(Some(Hover {
+                    contents: HoverContents::Markup(MarkupContent {
+                        kind: MarkupKind::Markdown,
+                        value,
+                    }),
+                    range: None,
+                }));
+            }
+        }
+
+        {
+            let spans = typed_map_for(state);
+            let byte = lsp_pos_to_byte_offset(&state.source, pos);
+            if let Some(value) = typed_identifier_hover(state, &spans, byte) {
+                return Ok(Some(Hover {
+                    contents: HoverContents::Markup(MarkupContent { kind: MarkupKind::Markdown, value }),
+                    range: None,
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    pub(crate) async fn completion_raw(&self, params: CompletionParams) -> Result<Option<CompletionResponse>> {
+        let uri = params.text_document_position.text_document.uri;
+        let pos = params.text_document_position.position;
+
+        let docs = self.documents.lock().await;
+        let state = match docs.get(&uri) {
+            Some(s) => s,
+            None => return Ok(Some(CompletionResponse::Array(keyword_items()))),
+        };
+
+        if is_cursor_in_block_comment(&state.source, pos) {
+            return Ok(None);
+        }
+
+        let offset = lsp_pos_to_byte_offset(&state.source, pos);
+        let recovered_attribute_program = if state.ast.is_none() {
+            let options = uri.to_file_path().ok().map_or_else(
+                || Self::compile_options(std::path::Path::new(".")),
+                |path| Self::compile_options_for_path(&path),
+            );
+            attribute_intelligence::program_without_incomplete_attribute(
+                &state.source,
+                offset,
+                options,
+            )
+        } else {
+            None
+        };
+        if let Some(items) = attribute_intelligence::attribute_completion_items(
+            &state.source,
+            offset,
+            state.ast.as_ref().or(recovered_attribute_program.as_ref()),
+        )
+        {
+            return Ok(Some(CompletionResponse::Array(items)));
+        }
+        if let Some(items) = decoder_completion_items(&state.source, offset) {
+            return Ok(Some(CompletionResponse::Array(items)));
+        }
+        if let Ok(path) = uri.to_file_path() {
+            if let Some(items) = package_metadata_completion_items(&path, &state.source, offset) {
+                return Ok(Some(CompletionResponse::Array(items)));
+            }
+        }
+
+        let repaired_ast = effective_ast(state);
+        let context = editor_context(&state.source, repaired_ast.as_deref(), offset);
+
+        // `|>` is a typed expression boundary, so stage completion is narrower
+        // than ordinary expression completion: only callables whose first
+        // parameter accepts the piped value are offered. This path is text
+        // tolerant and therefore works while the stage itself is incomplete.
+        if !matches!(
+            context,
+            EditorContext::Suppressed
+                | EditorContext::ImportPath { .. }
+                | EditorContext::SelectiveImport { .. }
+        ) {
+            if let Some(symbols) = state.effective_symbols() {
+                let snippets = self.client_features.lock().await.completion_snippets;
+                if let Some(items) =
+                    structured_pipe_completion_items(&state.source, offset, symbols, snippets)
+                {
+                    return Ok(Some(CompletionResponse::Array(items)));
+                }
+            }
+        }
+
+        let structured_pipe_trigger = params.context.as_ref().is_some_and(|ctx| {
+            ctx.trigger_kind == CompletionTriggerKind::TRIGGER_CHARACTER
+                && ctx.trigger_character.as_deref() == Some(">")
+        });
+        if structured_pipe_trigger {
+            // `>` is registered only so `|>` can request completion. A plain
+            // comparison/generic closer should not pop the full expression list.
+            return Ok(None);
+        }
+
+        // Punctuation triggers ("(", ",", quote, "/") only help inside calls and
+        // imports; elsewhere they would pop a full list after every comma.
+        let punctuation_trigger = params.context.as_ref().is_some_and(|ctx| {
+            ctx.trigger_kind == CompletionTriggerKind::TRIGGER_CHARACTER
+                && matches!(
+                    ctx.trigger_character.as_deref(),
+                    Some("(" | "," | "\"" | "/")
+                )
+        });
+        if punctuation_trigger && matches!(context, EditorContext::Expression) {
+            return Ok(None);
+        }
+        // `receiver.` (also `receiver.par|`) is a member access wherever it appears,
+        // including inside call arguments: offer the receiver type's members only.
+        if !matches!(
+            context,
+            EditorContext::Suppressed
+                | EditorContext::ImportPath { .. }
+                | EditorContext::SelectiveImport { .. }
+        ) {
+            if let Some(symbols) = state.effective_symbols() {
+                let index = self.workspace_index.lock().await;
+                if let Some(items) =
+                    typed_member_items_with_types(state, offset, symbols, &index, &uri)
+                {
+                    return Ok(Some(CompletionResponse::Array(items)));
+                }
+            }
+        }
+        match &context {
+            EditorContext::Suppressed => return Ok(None),
+            EditorContext::ImportPath { prefix, package } => {
+                let base = base_dir_from_uri(&uri);
+                let mut items = import_path_completion_items(&base, prefix, *package);
+                let start = byte_offset_to_lsp_position(&state.source, offset.saturating_sub(prefix.len()));
+                let end = byte_offset_to_lsp_position(&state.source, offset);
+                for item in &mut items {
+                    item.text_edit = Some(CompletionTextEdit::Edit(TextEdit {
+                        range: Range { start, end },
+                        new_text: item.insert_text.clone().unwrap_or_else(|| item.label.clone()),
+                    }));
+                }
+                return Ok(Some(CompletionResponse::Array(items)));
+            }
+            EditorContext::SelectiveImport {
+                type_only,
+                package,
+                path,
+                already,
+                close_at: _,
+            } => {
+                let base = base_dir_from_uri(&uri);
+                if let Some(path) = path {
+                    if let Some(items) = selective_import_completion_items(
+                        &base, path, *package, *type_only, already,
+                    ) {
+                        return Ok(Some(CompletionResponse::Array(items)));
+                    }
+                }
+            }
+            EditorContext::CallArguments { .. } => {
+                let index = self.workspace_index.lock().await;
+                if let Some(items) =
+                    named_argument_completion_items(state, &index, &uri, &state.source, offset)
+                {
+                    return Ok(Some(CompletionResponse::Array(items)));
+                }
+            }
+            _ => {}
+        }
+
+        // Task positions are classified from the text alone, so they work even
+        // when the file doesn't parse or resolve (no symbols yet).
+        if let Some(items) = task_completion_items(&state.source, state.effective_symbols(), offset)
+        {
+            return Ok(Some(CompletionResponse::Array(items)));
+        }
+
+        let symbols = match state.effective_symbols() {
+            Some(s) => s,
+            None => return Ok(Some(CompletionResponse::Array(keyword_items()))),
+        };
+
+        if let Some(items) = member_completion_items(&state.source, offset, symbols) {
+            return Ok(Some(CompletionResponse::Array(items)));
+        }
+
+        // Case 1: after `path::` — enumerate struct fields, enum variants,
+        // function-group members, or imported symbols
+        if let Some(path) = path_before_cursor(&state.source, pos) {
+            if let Some(struct_entry) = symbols.structs.get(&path) {
+                return Ok(Some(CompletionResponse::Array(struct_field_completions(
+                    symbols, &path, struct_entry,
+                ))));
+            }
+
+            if path.len() == 1 {
+                if let Some(items) = enum_or_group_path_completions(symbols, &path[0]) {
+                    return Ok(Some(CompletionResponse::Array(items)));
+                }
+            }
+
+            if symbols.imports.contains_key(&path[0]) {
+                if let Some(imported_sym) = state.effective_import_symbols().get(&path[0]) {
+                    if path.len() == 1 {
+                        // base:: → top-level exported symbols of imported file
+                        return Ok(Some(CompletionResponse::Array(import_completion_items(
+                            imported_sym,
+                        ))));
+                    } else {
+                        // base::StructName:: → fields of that struct in imported file
+                        let struct_path = path[1..].to_vec();
+                        if let Some(struct_entry) = imported_sym.structs.get(&struct_path) {
+                            return Ok(Some(CompletionResponse::Array(struct_field_completions(
+                                imported_sym,
+                                &struct_path,
+                                struct_entry,
+                            ))));
+                        }
+                    }
+                }
+                return Ok(Some(CompletionResponse::Array(vec![])));
+            }
+
+            return Ok(Some(CompletionResponse::Array(vec![])));
+        }
+
+        // Case 2: after bare `:` — type annotation position → offer type keywords
+        // `f(a: |)` has a colon too, but it is a named argument, not a type annotation.
+        let in_call_value = matches!(
+            &context,
+            EditorContext::CallArguments {
+                value_of: Some(_),
+                ..
+            }
+        );
+        if !in_call_value && is_in_type_position(&state.source, pos) {
+            return Ok(Some(CompletionResponse::Array(type_keyword_items())));
+        }
+
+        // Case 3: default expression position — tiered so locals rank first.
+        let snippets = self.client_features.lock().await.completion_snippets;
+        let mut items: Vec<CompletionItem> =
+            scope_completion_items(&local_names_at(&state.source, offset));
+        {
+            let index = self.workspace_index.lock().await;
+            items.extend(constructor_completion_items(
+                symbols, &index, &uri, snippets,
+            ));
+        }
+        items.extend(run_interpolation_params(&state.source, offset));
+        items.extend(
+            function_completion_items(&symbols.functions, snippets)
+                .into_iter()
+                .map(|item| {
+                    let tier = if BUILTIN_FUNCTION_NAMES.contains(&item.label.as_str()) {
+                        3
+                    } else {
+                        1
+                    };
+                    with_tier(item, tier)
+                }),
+        );
+        for (name, entry) in &symbols.globals {
+            if is_internal_dependency_name(name) {
+                continue;
+            }
+            let detail = match entry {
+                spar::resolver::GlobalEntry::Var { ty, .. } => Some(format_spar_type(ty)),
+                spar::resolver::GlobalEntry::Dynamic { .. } => Some("dynamic".to_string()),
+            };
+            items.push(with_tier(
+                CompletionItem {
+                    label: name.clone(),
+                    kind: Some(CompletionItemKind::VARIABLE),
+                    detail,
+                    ..Default::default()
+                },
+                1,
+            ));
+        }
+        for alias in symbols.imports.keys() {
+            items.push(with_tier(
+                CompletionItem {
+                    label: alias.clone(),
+                    kind: Some(CompletionItemKind::MODULE),
+                    ..Default::default()
+                },
+                2,
+            ));
+        }
+        items.extend(builtin_items().into_iter().map(|item| with_tier(item, 3)));
+        items.extend(
+            type_keyword_items()
+                .into_iter()
+                .map(|item| with_tier(item, 4)),
+        );
+        items.extend(keyword_items().into_iter().map(|item| with_tier(item, 9)));
+
+        // In `f(param: |)`, locals whose type matches the parameter come first.
+        {
+            let index = self.workspace_index.lock().await;
+            if let Some(expected) = expected_value_type(state, &index, &uri, &state.source, offset)
+            {
+                for item in &mut items {
+                    let is_local = item
+                        .sort_text
+                        .as_deref()
+                        .is_some_and(|text| text.starts_with("0_"));
+                    if is_local && item.detail.as_deref() == Some(expected.as_str()) {
+                        item.sort_text = Some(format!("00_{}", item.label));
+                    }
+                }
+            }
+        }
+
+        // A local may shadow a same-named global/function: keep the best-ranked
+        // (lowest tier) entry per label.
+        items.sort_by(|a, b| a.sort_text.cmp(&b.sort_text));
+        let mut seen = HashSet::new();
+        items.retain(|item| seen.insert(item.label.clone()));
+
+        Ok(Some(CompletionResponse::Array(items)))
+    }
+
+    pub(crate) async fn completion_resolve_raw(&self, item: CompletionItem) -> Result<CompletionItem> {
+        let features = self.client_features.lock().await.clone();
+        let index = self.workspace_index.lock().await;
+        Ok(enrich_completion_from_index(
+            item,
+            &index,
+            features.completion_resolve_detail,
+            features.completion_resolve_documentation,
+        ))
+    }
+
+    pub(crate) async fn signature_help_raw(&self, params: SignatureHelpParams) -> Result<Option<SignatureHelp>> {
+        let uri = params.text_document_position_params.text_document.uri;
+        let pos = params.text_document_position_params.position;
+        let docs = self.documents.lock().await;
+        let Some(state) = docs.get(&uri) else {
+            return Ok(None);
+        };
+        let offset = lsp_pos_to_byte_offset(&state.source, pos);
+        let recovered_attribute_program = if state.ast.is_none() {
+            let options = uri.to_file_path().ok().map_or_else(
+                || Self::compile_options(std::path::Path::new(".")),
+                |path| Self::compile_options_for_path(&path),
+            );
+            attribute_intelligence::program_without_incomplete_attribute(
+                &state.source, offset, options,
+            )
+        } else {
+            None
+        };
+        if let Some(help) = attribute_intelligence::attribute_signature_help(
+            &state.source,
+            offset,
+            state.ast.as_ref().or(recovered_attribute_program.as_ref()),
+        ) {
+            return Ok(Some(help));
+        }
+        let index = self.workspace_index.lock().await;
+        Ok(signature_help_at(
+            state,
+            &index,
+            &uri,
+            &state.source,
+            offset,
+        ))
+    }
+}
+
+/// Last line of defence against compiler-internal names (`SparModule<hash>Name`) reaching the editor.
+mod clean_lsp {
+    use spar::naming::demangle;
+    use tower_lsp::lsp_types::*;
+
+    fn markup(c: &mut HoverContents) {
+        match c {
+            HoverContents::Markup(m) => m.value = demangle(&m.value),
+            HoverContents::Scalar(MarkedString::String(s)) => *s = demangle(s),
+            HoverContents::Scalar(MarkedString::LanguageString(l)) => l.value = demangle(&l.value),
+            HoverContents::Array(items) => {
+                for i in items {
+                    match i {
+                        MarkedString::String(s) => *s = demangle(s),
+                        MarkedString::LanguageString(l) => l.value = demangle(&l.value),
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn hover(h: Option<Hover>) -> Option<Hover> {
+        h.map(|mut h| {
+            markup(&mut h.contents);
+            h
+        })
+    }
+
+    fn item(i: &mut CompletionItem) {
+        i.label = demangle(&i.label);
+        if let Some(d) = &mut i.detail {
+            *d = demangle(d);
+        }
+        if let Some(f) = &mut i.filter_text {
+            *f = demangle(f);
+        }
+        if let Some(t) = &mut i.insert_text {
+            *t = demangle(t);
+        }
+        if let Some(d) = &mut i.documentation {
+            match d {
+                Documentation::String(s) => *s = demangle(s),
+                Documentation::MarkupContent(m) => m.value = demangle(&m.value),
+            }
+        }
+        if let Some(ld) = &mut i.label_details {
+            if let Some(x) = &mut ld.detail {
+                *x = demangle(x);
+            }
+            if let Some(x) = &mut ld.description {
+                *x = demangle(x);
+            }
+        }
+    }
+
+    pub fn completion(r: Option<CompletionResponse>) -> Option<CompletionResponse> {
+        r.map(|mut r| {
+            match &mut r {
+                CompletionResponse::Array(v) => v.iter_mut().for_each(item),
+                CompletionResponse::List(l) => l.items.iter_mut().for_each(item),
+            }
+            r
+        })
+    }
+
+    pub fn completion_resolve(mut i: CompletionItem) -> CompletionItem {
+        item(&mut i);
+        i
+    }
+
+    pub fn signature_help(s: Option<SignatureHelp>) -> Option<SignatureHelp> {
+        s.map(|mut s| {
+            for sig in &mut s.signatures {
+                sig.label = demangle(&sig.label);
+                if let Some(Documentation::MarkupContent(m)) = &mut sig.documentation {
+                    m.value = demangle(&m.value);
+                }
+                for p in sig.parameters.iter_mut().flatten() {
+                    if let ParameterLabel::Simple(l) = &mut p.label {
+                        *l = demangle(l);
+                    }
+                }
+            }
+            s
+        })
     }
 }

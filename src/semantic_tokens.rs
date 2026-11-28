@@ -1,35 +1,35 @@
 // ── Semantic token infrastructure ────────────────────────────────────────────
 
 const TOKEN_TYPES: &[SemanticTokenType] = &[
-    SemanticTokenType::VARIABLE,  // 0
-    SemanticTokenType::FUNCTION,  // 1
-    SemanticTokenType::PARAMETER, // 2
-    SemanticTokenType::PROPERTY,  // 3
-    SemanticTokenType::NAMESPACE, // 4
-    SemanticTokenType::TYPE,      // 5
-    SemanticTokenType::new("section"), // 6
-    SemanticTokenType::new("task"), // 7
-    SemanticTokenType::new("taskField"), // 8
-    SemanticTokenType::KEYWORD,   // 9
-    SemanticTokenType::ENUM,      // 10
-    SemanticTokenType::new("functionGroup"), // 11
-    SemanticTokenType::new("shellCommand"), // 12
-    SemanticTokenType::new("shellBuiltin"), // 13
-    SemanticTokenType::new("shellArgument"), // 14
-    SemanticTokenType::new("shellFlag"), // 15
-    SemanticTokenType::new("shellOperator"), // 16
-    SemanticTokenType::new("shellRedirect"), // 17
-    SemanticTokenType::new("shellEnvironment"), // 18
+    SemanticTokenType::VARIABLE,                  // 0
+    SemanticTokenType::FUNCTION,                  // 1
+    SemanticTokenType::PARAMETER,                 // 2
+    SemanticTokenType::PROPERTY,                  // 3
+    SemanticTokenType::NAMESPACE,                 // 4
+    SemanticTokenType::TYPE,                      // 5
+    SemanticTokenType::new("struct"),             // 6
+    SemanticTokenType::new("task"),               // 7
+    SemanticTokenType::new("taskField"),          // 8
+    SemanticTokenType::KEYWORD,                   // 9
+    SemanticTokenType::ENUM,                      // 10
+    SemanticTokenType::new("functionGroup"),      // 11
+    SemanticTokenType::new("shellCommand"),       // 12
+    SemanticTokenType::new("shellBuiltin"),       // 13
+    SemanticTokenType::new("shellArgument"),      // 14
+    SemanticTokenType::new("shellFlag"),          // 15
+    SemanticTokenType::new("shellOperator"),      // 16
+    SemanticTokenType::new("shellRedirect"),      // 17
+    SemanticTokenType::new("shellEnvironment"),   // 18
     SemanticTokenType::new("shellInterpolation"), // 19
-    SemanticTokenType::TYPE_PARAMETER, // 20
+    SemanticTokenType::TYPE_PARAMETER,            // 20
     SemanticTokenType::new("declarationKeyword"), // 21
-    SemanticTokenType::new("structuredPipe"), // 22
+    SemanticTokenType::new("structuredPipe"),     // 22
 ];
 
 const TOKEN_MODIFIERS: &[SemanticTokenModifier] = &[
-    SemanticTokenModifier::DECLARATION, // bit 0 = 1
-    SemanticTokenModifier::new("resolved"), // bit 1 = 2
-    SemanticTokenModifier::new("unresolved"), // bit 2 = 4
+    SemanticTokenModifier::DECLARATION,           // bit 0 = 1
+    SemanticTokenModifier::new("resolved"),       // bit 1 = 2
+    SemanticTokenModifier::new("unresolved"),     // bit 2 = 4
     SemanticTokenModifier::new("defaultLibrary"), // bit 3 = 8
 ];
 
@@ -39,7 +39,7 @@ const TT_PARAMETER: u32 = 2;
 const TT_PROPERTY: u32 = 3;
 const TT_NAMESPACE: u32 = 4;
 const TT_TYPE: u32 = 5;
-const TT_SECTION: u32 = 6;
+const TT_STRUCT: u32 = 6;
 const TT_TASK: u32 = 7;
 const TT_TASK_FIELD: u32 = 8;
 const TT_KEYWORD: u32 = 9;
@@ -104,14 +104,9 @@ fn sanitize_raw_tokens(source: &str, raw: Vec<RawToken>) -> Vec<RawToken> {
                 return false;
             };
             let line = line.strip_suffix('\r').unwrap_or(line);
-            let start = lsp_pos_to_byte_offset(
-                line,
-                Position::new(0, token.start_char),
-            );
-            let end = lsp_pos_to_byte_offset(
-                line,
-                Position::new(0, token.start_char + token.length),
-            );
+            let start = lsp_pos_to_byte_offset(line, Position::new(0, token.start_char));
+            let end =
+                lsp_pos_to_byte_offset(line, Position::new(0, token.start_char + token.length));
             if start >= end || end > line.len() {
                 return false;
             }
@@ -122,55 +117,29 @@ fn sanitize_raw_tokens(source: &str, raw: Vec<RawToken>) -> Vec<RawToken> {
             if is_symbolic_semantic_type(token.token_type) {
                 return !text.trim().is_empty();
             }
-            text.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '-')
+            text.chars()
+                .all(|c| c.is_alphanumeric() || c == '_' || c == '-')
         })
         .collect();
     // Stable sort: earlier-pushed (AST) tokens win over language-word tokens at
     // the same start; longer tokens win over shorter ones starting together.
-    valid.sort_by_key(|token| (token.line, token.start_char, std::cmp::Reverse(token.length)));
+    valid.sort_by_key(|token| {
+        (
+            token.line,
+            token.start_char,
+            std::cmp::Reverse(token.length),
+        )
+    });
     let mut out: Vec<RawToken> = Vec::with_capacity(valid.len());
     for token in valid {
         if let Some(previous) = out.last() {
-            if previous.line == token.line && token.start_char < previous.start_char + previous.length {
+            if previous.line == token.line
+                && token.start_char < previous.start_char + previous.length
+            {
                 continue;
             }
         }
         out.push(token);
-    }
-    out
-}
-
-/// Blank (with spaces, keeping every byte offset and newline) the statement that
-/// contains byte `at`: from just after the previous `;`, `{` or `}` through the next
-/// `;` (inclusive) or up to the next `}`.
-/// How many broken statements `repair_source` will blank before giving up; a
-/// task-runner file can have one bad line per task.
-const REPAIR_ATTEMPTS: usize = 48;
-
-fn blank_statement_around(text: &str, at: usize) -> String {
-    let bytes = text.as_bytes();
-    let at = at.min(bytes.len());
-    let mut start = at;
-    while start > 0 && !matches!(bytes[start - 1], b';' | b'{' | b'}') {
-        start -= 1;
-    }
-    let mut end = at;
-    while end < bytes.len() && !matches!(bytes[end], b';' | b'}') {
-        end += 1;
-    }
-    if end < bytes.len() && bytes[end] == b';' {
-        end += 1;
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut index = 0usize;
-    for ch in text.chars() {
-        let width = ch.len_utf8();
-        if index >= start && index < end && ch != '\n' {
-            out.extend(std::iter::repeat_n(' ', width));
-        } else {
-            out.push(ch);
-        }
-        index += width;
     }
     out
 }
@@ -183,51 +152,6 @@ fn parse_with_statement_repair(source: &str) -> Option<Program> {
     let text = repair_source(source)?;
     let tokens = Lexer::new(&text).tokenize().ok()?;
     Parser::new(tokens).parse().ok()
-}
-
-/// The text of `source` after blanking, in place, each statement the lexer or
-/// parser rejects, until the rest lexes and parses. `None` when it cannot be
-/// made to parse. Offsets never move.
-pub(crate) fn repair_source(source: &str) -> Option<String> {
-    let mut text = source.to_string();
-    for _ in 0..REPAIR_ATTEMPTS {
-        let failure = match Lexer::new(&text).tokenize() {
-            Ok(tokens) => match Parser::new(tokens).parse() {
-                Ok(_) => return Some(text),
-                Err(SparError::ParseError { span, .. }) => (false, span.start),
-                Err(SparError::LexError { span, .. }) => (true, span.start),
-                Err(_) => return None,
-            },
-            Err(SparError::LexError { span, .. }) => (true, span.start),
-            Err(SparError::ParseError { span, .. }) => (false, span.start),
-            Err(_) => return None,
-        };
-        // A lexical error can sit inside a string or a `#{...}` escape, where
-        // statement boundaries (`;`, `{`, `}`) are unreliable: blank the whole
-        // physical line. A parse error blanks the statement around it.
-        let repaired = if failure.0 {
-            blank_line_around(&text, failure.1)
-        } else {
-            blank_statement_around(&text, failure.1)
-        };
-        if repaired == text {
-            return None;
-        }
-        text = repaired;
-    }
-    None
-}
-
-/// Replaces the physical line containing byte offset `at` with spaces.
-fn blank_line_around(text: &str, at: usize) -> String {
-    let at = at.min(text.len());
-    let start = text[..at].rfind('\n').map_or(0, |index| index + 1);
-    let end = text[at..].find('\n').map_or(text.len(), |index| at + index);
-    let mut out = String::with_capacity(text.len());
-    out.push_str(&text[..start]);
-    out.extend(text[start..end].chars().map(|_| ' '));
-    out.push_str(&text[end..]);
-    out
 }
 
 fn build_semantic_raw_tokens(state: &DocumentState) -> Vec<RawToken> {
@@ -278,7 +202,9 @@ struct SemanticKinds {
     library_functions: HashSet<String>,
 }
 
-const BUILTIN_FUNCTION_NAMES: &[&str] = &["env", "int", "float", "str", "bool", "len", "print", "println", "assert"];
+const BUILTIN_FUNCTION_NAMES: &[&str] = &[
+    "env", "int", "float", "string", "bool", "len", "print", "println", "assert",
+];
 
 impl SemanticKinds {
     fn from_program(program: &Program) -> Self {
@@ -286,7 +212,10 @@ impl SemanticKinds {
         let mut kinds = Self {
             enums: HashSet::new(),
             function_groups: HashSet::new(),
-            library_functions: BUILTIN_FUNCTION_NAMES.iter().map(|name| name.to_string()).collect(),
+            library_functions: BUILTIN_FUNCTION_NAMES
+                .iter()
+                .map(|name| name.to_string())
+                .collect(),
         };
         for item in &program.items {
             match item {
@@ -311,7 +240,11 @@ impl SemanticKinds {
 
     fn call_modifiers(&self, name: &str) -> u32 {
         let member = name.rsplit("::").next().unwrap_or(name);
-        if self.library_functions.contains(member) { MOD_DEFAULT_LIBRARY } else { MOD_NONE }
+        if self.library_functions.contains(member) {
+            MOD_DEFAULT_LIBRARY
+        } else {
+            MOD_NONE
+        }
     }
 
     fn named_type_token(&self, name: &str) -> u32 {
@@ -429,21 +362,28 @@ fn collect_expr_tokens(
 ) {
     use spar::ast::{Expr, StringPart};
     match expr {
+        Expr::Match { scrutinee, arms, .. } => {
+            collect_expr_tokens(scrutinee, source, kinds, out);
+            for arm in arms {
+                collect_expr_tokens(&arm.body, source, kinds, out);
+            }
+        }
         Expr::Call {
             name,
             name_span,
             args,
             ..
         } => {
-            out.push(raw_from_span(name_span, TT_FUNCTION, kinds.call_modifiers(name)));
+            out.push(raw_from_span(
+                name_span,
+                TT_FUNCTION,
+                kinds.call_modifiers(name),
+            ));
             if let Some((qualifier, _)) = name.split_once("::") {
                 if let Some(token_type) = kinds.qualifier_token(qualifier) {
-                    if let Some(tok) = find_qualifier_token_before(
-                        source,
-                        name_span.start,
-                        qualifier,
-                        token_type,
-                    ) {
+                    if let Some(tok) =
+                        find_qualifier_token_before(source, name_span.start, qualifier, token_type)
+                    {
                         out.push(tok);
                     }
                 }
@@ -454,17 +394,20 @@ fn collect_expr_tokens(
         }
         Expr::FnCall(fc) => {
             let member = fc.name.rsplit("::").next().unwrap_or(&fc.name);
-            if let Some(tok) = find_ident_token(source, fc.span.start, member, TT_FUNCTION, kinds.call_modifiers(&fc.name)) {
+            if let Some(tok) = find_ident_token(
+                source,
+                fc.span.start,
+                member,
+                TT_FUNCTION,
+                kinds.call_modifiers(&fc.name),
+            ) {
                 out.push(tok);
             }
             if let Some((qualifier, _)) = fc.name.split_once("::") {
                 if let Some(token_type) = kinds.qualifier_token(qualifier) {
-                    if let Some(tok) = find_qualifier_token_before(
-                        source,
-                        fc.span.start,
-                        qualifier,
-                        token_type,
-                    ) {
+                    if let Some(tok) =
+                        find_qualifier_token_before(source, fc.span.start, qualifier, token_type)
+                    {
                         out.push(tok);
                     }
                 }
@@ -487,13 +430,9 @@ fn collect_expr_tokens(
         Expr::NamespaceRef(nr) => {
             if let Some(qualifier) = nr.segments.first() {
                 if let Some(token_type) = kinds.qualifier_token(qualifier) {
-                    if let Some(tok) = find_ident_token(
-                        source,
-                        nr.span.start,
-                        qualifier,
-                        token_type,
-                        MOD_NONE,
-                    ) {
+                    if let Some(tok) =
+                        find_ident_token(source, nr.span.start, qualifier, token_type, MOD_NONE)
+                    {
                         out.push(tok);
                     }
                 }
@@ -505,12 +444,14 @@ fn collect_expr_tokens(
         }
         Expr::Unary { operand, .. } => collect_expr_tokens(operand, source, kinds, out),
         Expr::Await { value, .. } => collect_expr_tokens(value, source, kinds, out),
-        Expr::List(items, _) => {
+        Expr::List(items, _) | Expr::Tuple(items, _) => {
             for item in items {
                 collect_expr_tokens(item, source, kinds, out);
             }
         }
-        Expr::Grouped(inner, _) => collect_expr_tokens(inner, source, kinds, out),
+        Expr::Grouped(inner, _) | Expr::TupleField { base: inner, .. } => {
+            collect_expr_tokens(inner, source, kinds, out)
+        }
         Expr::Comprehension {
             var_name_span,
             source: comp_src,
@@ -537,18 +478,18 @@ fn collect_expr_tokens(
             }
         }
         Expr::Object(items, _) => {
-            use spar::ast::{FieldValue, SectionItem};
+            use spar::ast::{FieldValue, ObjectItem};
             // Minimal, structurally-correct recursion — no new semantic-token
             // classification for object-literal field names here; that's
             // deferred LSP/highlighter work, tracked separately.
             for item in items {
                 match item {
-                    SectionItem::Field(f) => {
+                    ObjectItem::Field(f) => {
                         if let Some(FieldValue::Expr(e)) = &f.value {
                             collect_expr_tokens(e, source, kinds, out);
                         }
                     }
-                    SectionItem::Spread(sp) => collect_expr_tokens(&sp.expr, source, kinds, out),
+                    ObjectItem::Spread(sp) => collect_expr_tokens(&sp.expr, source, kinds, out),
                 }
             }
         }
@@ -558,7 +499,12 @@ fn collect_expr_tokens(
             collect_expr_tokens(base, source, kinds, out);
             out.push(raw_from_span(field_span, TT_PROPERTY, MOD_NONE));
         }
-        Expr::Closure { params, return_type, body, span } => {
+        Expr::Closure {
+            params,
+            return_type,
+            body,
+            span,
+        } => {
             for param in params {
                 if let Some(token) = find_ident_token(
                     source,
@@ -583,7 +529,12 @@ fn collect_expr_tokens(
                 }
             }
         }
-        Expr::MethodCall { receiver, method_span, args, .. } => {
+        Expr::MethodCall {
+            receiver,
+            method_span,
+            args,
+            ..
+        } => {
             collect_expr_tokens(receiver, source, kinds, out);
             out.push(raw_from_span(method_span, TT_FUNCTION, MOD_NONE));
             for arg in args {
@@ -633,14 +584,16 @@ fn collect_expr_tokens(
             }
         }
         Expr::Shell(shell) | Expr::ExecShell(shell) => {
-            let keyword = source
+            // A `~` marker statement has no keyword word to highlight.
+            let is_marker = source
                 .get(shell.span.start..)
-                .filter(|tail| tail.starts_with("command"))
-                .map_or("shell", |_| "command");
-            if let Some(token) =
-                find_ident_token(source, shell.span.start, keyword, TT_KEYWORD, MOD_NONE)
-            {
-                out.push(token);
+                .is_some_and(|tail| tail.starts_with('~'));
+            if !is_marker {
+                if let Some(token) =
+                    find_ident_token(source, shell.span.start, "__shell", TT_KEYWORD, MOD_NONE)
+                {
+                    out.push(token);
+                }
             }
             collect_shell_semantic_tokens(shell, source, kinds, out);
         }
@@ -660,6 +613,16 @@ fn collect_stmts_tokens(
     use spar::ast::{FuncStmt as FS, ReturnValue};
     for stmt in stmts {
         match stmt {
+            FS::TupleBinding { names, value, .. } => {
+                for (name, span) in names {
+                    if let Some(tok) =
+                        find_ident_token(source, span.start, name, TT_VARIABLE, MOD_DECLARATION)
+                    {
+                        out.push(tok);
+                    }
+                }
+                collect_expr_tokens(value, source, kinds, out);
+            }
             FS::LocalVar(lv) => {
                 if let Some(tok) = find_ident_token(
                     source,
@@ -673,13 +636,19 @@ fn collect_stmts_tokens(
                 collect_expr_tokens(&lv.value, source, kinds, out);
             }
             FS::Assignment { name, value, span } => {
-                if let Some(token) = find_ident_token(source, span.start, name, TT_VARIABLE, MOD_NONE)
+                if let Some(token) =
+                    find_ident_token(source, span.start, name, TT_VARIABLE, MOD_NONE)
                 {
                     out.push(token);
                 }
                 collect_expr_tokens(value, source, kinds, out);
             }
-            FS::FieldAssignment { base, fields, value, span } => {
+            FS::FieldAssignment {
+                base,
+                fields,
+                value,
+                span,
+            } => {
                 if let Some(token) =
                     find_ident_token(source, span.start, base, TT_VARIABLE, MOD_NONE)
                 {
@@ -706,11 +675,6 @@ fn collect_stmts_tokens(
             FS::Return(rv, _) => match rv {
                 ReturnValue::Void => {}
                 ReturnValue::Expr(e) => collect_expr_tokens(e, source, kinds, out),
-                ReturnValue::SectionBlock(fields) => {
-                    for rf in fields {
-                        collect_expr_tokens(&rf.value, source, kinds, out);
-                    }
-                }
             },
             FS::If(if_stmt) => {
                 collect_expr_tokens(&if_stmt.condition, source, kinds, out);
@@ -720,13 +684,9 @@ fn collect_stmts_tokens(
             FS::For(statement) => {
                 match &statement.binding {
                     spar::ast::ForBinding::Value { name, span } => {
-                        if let Some(token) = find_ident_token(
-                            source,
-                            span.start,
-                            name,
-                            TT_VARIABLE,
-                            MOD_DECLARATION,
-                        ) {
+                        if let Some(token) =
+                            find_ident_token(source, span.start, name, TT_VARIABLE, MOD_DECLARATION)
+                        {
                             out.push(token);
                         }
                     }
@@ -742,6 +702,12 @@ fn collect_stmts_tokens(
                     }
                 }
                 collect_expr_tokens(&statement.iterable, source, kinds, out);
+                collect_stmts_tokens(&statement.body, source, kinds, out);
+            }
+            FS::While(statement) => {
+                if let Some(condition) = &statement.condition {
+                    collect_expr_tokens(condition, source, kinds, out);
+                }
                 collect_stmts_tokens(&statement.body, source, kinds, out);
             }
             FS::Try(statement) => {
@@ -763,16 +729,16 @@ fn collect_stmts_tokens(
     }
 }
 
-fn collect_section_items_tokens(
-    items: &[spar::ast::SectionItem],
+fn collect_struct_items_tokens(
+    items: &[spar::ast::ObjectItem],
     source: &str,
     kinds: &SemanticKinds,
     out: &mut Vec<RawToken>,
 ) {
-    use spar::ast::{FieldValue, SectionItem};
+    use spar::ast::{FieldValue, ObjectItem};
     for item in items {
         match item {
-            SectionItem::Field(fd) => {
+            ObjectItem::Field(fd) => {
                 if let Some(tok) = find_ident_token(
                     source,
                     fd.span.start,
@@ -787,13 +753,13 @@ fn collect_section_items_tokens(
                 }
                 match &fd.value {
                     Some(FieldValue::Expr(e)) => collect_expr_tokens(e, source, kinds, out),
-                    Some(FieldValue::Nested(nested)) => {
-                        collect_section_items_tokens(nested, source, kinds, out)
+                    Some(FieldValue::Object(nested)) => {
+                        collect_struct_items_tokens(nested, source, kinds, out)
                     }
                     None => {}
                 }
             }
-            SectionItem::Spread(ss) => collect_expr_tokens(&ss.expr, source, kinds, out),
+            ObjectItem::Spread(ss) => collect_expr_tokens(&ss.expr, source, kinds, out),
         }
     }
 }
@@ -840,21 +806,44 @@ fn collect_type_tokens_from(
         }
     }
     match ty {
-        SparType::Named(name) => emit(source, name, kinds.named_type_token(name), MOD_NONE, from_byte, out),
-        SparType::TypeParameter(name) => emit(source, name, TT_TYPE_PARAMETER, MOD_NONE, from_byte, out),
+        SparType::Named(name) => emit(
+            source,
+            name,
+            kinds.named_type_token(name),
+            MOD_NONE,
+            from_byte,
+            out,
+        ),
+        SparType::TypeParameter(name) => {
+            emit(source, name, TT_TYPE_PARAMETER, MOD_NONE, from_byte, out)
+        }
         SparType::List(inner) => collect_type_tokens_from(inner, source, from_byte, kinds, out),
         SparType::Applied { name, arguments } => {
-            let modifiers = if BUILTIN_GENERICS.contains(&name.as_str()) { MOD_DEFAULT_LIBRARY } else { MOD_NONE };
-            let mut cursor = emit(source, name, kinds.named_type_token(name), modifiers, from_byte, out);
+            let modifiers = if BUILTIN_GENERICS.contains(&name.as_str()) {
+                MOD_DEFAULT_LIBRARY
+            } else {
+                MOD_NONE
+            };
+            let mut cursor = emit(
+                source,
+                name,
+                kinds.named_type_token(name),
+                modifiers,
+                from_byte,
+                out,
+            );
             for argument in arguments {
                 cursor = collect_type_tokens_from(argument, source, cursor, kinds, out);
             }
             cursor
         }
-        SparType::Function { params, return_type } => {
+        SparType::Function {
+            params,
+            return_type,
+        } => {
             let mut cursor = from_byte;
             for param in params {
-                cursor = collect_type_tokens_from(param, source, cursor, kinds, out);
+                cursor = collect_type_tokens_from(&param.ty, source, cursor, kinds, out);
             }
             collect_type_tokens_from(return_type, source, cursor, kinds, out)
         }
@@ -929,7 +918,7 @@ fn collect_task_tokens(
     let Some((body_start, body_end)) = task_body_bounds(program, source, index, task) else {
         return;
     };
-    // Task metadata is its own visual category, distinct from section properties.
+    // Task metadata is its own visual category, distinct from struct properties.
     for (name, expression) in expressions {
         if let Some(expression) = expression {
             if let Some(token) = find_task_field_token(source, body_start, body_end, name) {
@@ -945,6 +934,9 @@ fn collect_task_tokens(
     }
     for dependency in &task.depends_on {
         out.push(raw_from_span(&dependency.span, TT_TASK, MOD_NONE));
+        for argument in &dependency.args {
+            collect_expr_tokens(&argument.value, source, kinds, out);
+        }
     }
     let mut env_search = find_ident_byte(source, body_start, "env")
         .map(|start| start + "env".len())
@@ -1030,11 +1022,18 @@ fn collect_import_item_tokens(
             program.items.iter().find_map(|candidate| match candidate {
                 TopLevelItem::Function(f) if f.name == item.name => Some((
                     TT_FUNCTION,
-                    if f.trusted_native { MOD_DEFAULT_LIBRARY } else { MOD_NONE },
+                    if f.trusted_native {
+                        MOD_DEFAULT_LIBRARY
+                    } else {
+                        MOD_NONE
+                    },
                 )),
                 TopLevelItem::Type(t) if t.name == item.name => Some((TT_TYPE, MOD_NONE)),
+                TopLevelItem::Struct(t) if t.name == item.name => Some((TT_TYPE, MOD_NONE)),
                 TopLevelItem::Enum(e) if e.name == item.name => Some((TT_ENUM, MOD_NONE)),
-                TopLevelItem::FunctionGroup(g) if g.name == item.name => Some((TT_FUNCTION_GROUP, MOD_NONE)),
+                TopLevelItem::FunctionGroup(g) if g.name == item.name => {
+                    Some((TT_FUNCTION_GROUP, MOD_NONE))
+                }
                 TopLevelItem::Var(v) if v.name == item.name => Some((TT_VARIABLE, MOD_NONE)),
                 _ => None,
             })
@@ -1046,11 +1045,19 @@ fn collect_import_item_tokens(
                 (TT_FUNCTION, MOD_NONE)
             }
         });
-        if let Some(token) = raw_token_from_bytes(source, item.name_span.start, item.name_span.end, token_type, modifiers) {
+        if let Some(token) = raw_token_from_bytes(
+            source,
+            item.name_span.start,
+            item.name_span.end,
+            token_type,
+            modifiers,
+        ) {
             out.push(token);
         }
         if let Some(alias) = &item.alias {
-            if let Some(token) = find_ident_token(source, item.name_span.end, alias, token_type, modifiers) {
+            if let Some(token) =
+                find_ident_token(source, item.name_span.end, alias, token_type, modifiers)
+            {
                 out.push(token);
             }
         }
@@ -1096,26 +1103,28 @@ fn collect_tokens_with_kinds(
                     collect_expr_tokens(expr, source, kinds, out);
                 }
             }
-            TL::Section(sd) => {
-                let mut search_from = sd.span.start;
-                for seg in &sd.path {
-                    if let Some(byte_off) = find_ident_byte(source, search_from, seg) {
-                        let (line, col) = byte_to_lsp_pos(source, byte_off);
-                        out.push(RawToken {
-                            line,
-                            start_char: col,
-                            length: seg.len() as u32,
-                            token_type: TT_SECTION,
-                            modifiers: MOD_DECLARATION,
-                        });
-                        search_from = byte_off + seg.len();
-                    }
+            TL::Struct(sd) => {
+                if let Some(byte_off) = find_ident_byte(source, sd.span.start, &sd.name) {
+                    let (line, col) = byte_to_lsp_pos(source, byte_off);
+                    out.push(RawToken {
+                        line,
+                        start_char: col,
+                        length: sd.name.len() as u32,
+                        token_type: TT_TYPE,
+                        modifiers: MOD_DECLARATION,
+                    });
                 }
-                // `[Section] -> TypeName { ... }` — TypeName gets its own token.
+                for parameter in &sd.type_parameters {
+                    out.push(raw_from_span(
+                        &parameter.span,
+                        TT_TYPE_PARAMETER,
+                        MOD_DECLARATION,
+                    ));
+                }
                 if let Some(binding) = &sd.type_binding {
                     out.push(raw_from_span(&binding.span, TT_TYPE, MOD_NONE));
                 }
-                collect_section_items_tokens(&sd.items, source, kinds, out);
+                collect_struct_items_tokens(&sd.items, source, kinds, out);
             }
             TL::Impl(imp) => {
                 collect_named_type_token(&imp.target, source, imp.span.start, kinds, out);
@@ -1174,10 +1183,22 @@ fn collect_tokens_with_kinds(
                 }
             }
             TL::Function(fd) => {
-                let library = if fd.trusted_native { MOD_DEFAULT_LIBRARY } else { MOD_NONE };
-                out.push(raw_from_span(&fd.name_span, TT_FUNCTION, MOD_DECLARATION | library));
+                let library = if fd.trusted_native {
+                    MOD_DEFAULT_LIBRARY
+                } else {
+                    MOD_NONE
+                };
+                out.push(raw_from_span(
+                    &fd.name_span,
+                    TT_FUNCTION,
+                    MOD_DECLARATION | library,
+                ));
                 for type_parameter in &fd.type_parameters {
-                    out.push(raw_from_span(&type_parameter.span, TT_TYPE_PARAMETER, MOD_DECLARATION));
+                    out.push(raw_from_span(
+                        &type_parameter.span,
+                        TT_TYPE_PARAMETER,
+                        MOD_DECLARATION,
+                    ));
                 }
                 for param in &fd.params {
                     if let Some(tok) = find_ident_token(
@@ -1200,17 +1221,21 @@ fn collect_tokens_with_kinds(
             TL::Type(td) => {
                 out.push(raw_from_span(&td.name_span, TT_TYPE, MOD_DECLARATION));
                 for type_parameter in &td.type_parameters {
-                    out.push(raw_from_span(&type_parameter.span, TT_TYPE_PARAMETER, MOD_DECLARATION));
+                    out.push(raw_from_span(
+                        &type_parameter.span,
+                        TT_TYPE_PARAMETER,
+                        MOD_DECLARATION,
+                    ));
                 }
                 collect_type_fields_tokens(&td.fields, source, kinds, out);
             }
-            TL::SchemaSection(sd) => {
+            TL::Schema(sd) => {
                 if let Some(tok) =
                     find_ident_token(source, sd.span.start, &sd.name, TT_TYPE, MOD_DECLARATION)
                 {
                     out.push(tok);
                 }
-                collect_schema_fields_tokens(&sd.fields, source, out);
+                collect_schema_fields_tokens(&sd.fields, source, kinds, out);
             }
             TL::SchemaFrom(sf) => {
                 if let Some(tok) =
@@ -1221,6 +1246,19 @@ fn collect_tokens_with_kinds(
                 out.push(raw_from_span(&sf.source_type_span, TT_TYPE, MOD_NONE));
             }
             TL::Import(decl) => collect_import_item_tokens(decl, resolved, source, out),
+            TL::Trait(decl) => {
+                out.push(raw_from_span(&decl.name_span, TT_TYPE, MOD_DECLARATION));
+                for method in &decl.methods {
+                    out.push(raw_from_span(&method.function.name_span, TT_FUNCTION, MOD_DECLARATION));
+                    for parameter in &method.function.params {
+                        if let Some(token) = find_ident_token(source, parameter.span.start, &parameter.name, TT_PARAMETER, MOD_DECLARATION) {
+                            out.push(token);
+                        }
+                        collect_named_type_token(&parameter.ty, source, parameter.span.start, kinds, out);
+                    }
+                    collect_named_type_token(&method.function.ret, source, method.function.ret_span.start, kinds, out);
+                }
+            }
             TL::Enum(ed) => {
                 out.push(raw_from_span(&ed.name_span, TT_ENUM, MOD_DECLARATION));
             }
@@ -1237,7 +1275,11 @@ fn collect_tokens_with_kinds(
                 for f in &gd.functions {
                     out.push(raw_from_span(&f.name_span, TT_FUNCTION, MOD_DECLARATION));
                     for type_parameter in &f.type_parameters {
-                        out.push(raw_from_span(&type_parameter.span, TT_TYPE_PARAMETER, MOD_DECLARATION));
+                        out.push(raw_from_span(
+                            &type_parameter.span,
+                            TT_TYPE_PARAMETER,
+                            MOD_DECLARATION,
+                        ));
                     }
                     for param in &f.params {
                         if let Some(tok) = find_ident_token(
@@ -1249,13 +1291,7 @@ fn collect_tokens_with_kinds(
                         ) {
                             out.push(tok);
                         }
-                        collect_named_type_token(
-                            &param.ty,
-                            source,
-                            param.span.start,
-                            kinds,
-                            out,
-                        );
+                        collect_named_type_token(&param.ty, source, param.span.start, kinds, out);
                     }
                     collect_named_type_token(&f.ret, source, f.ret_span.start, kinds, out);
                     collect_stmts_tokens(&f.body.stmts, source, kinds, out);
@@ -1283,7 +1319,7 @@ fn collect_language_words(source: &str, out: &mut Vec<RawToken>) {
     let mut after_hash_bracket = false;
     for spanned in &tokens {
         let (token_type, modifiers) = match &spanned.token {
-            Token::HashBracket => {
+            Token::HashBracket | Token::HashBangBracket => {
                 after_hash_bracket = true;
                 (TT_DECLARATION_KEYWORD, MOD_NONE)
             }
@@ -1291,16 +1327,41 @@ fn collect_language_words(source: &str, out: &mut Vec<RawToken>) {
                 after_hash_bracket = false;
                 (TT_DECLARATION_KEYWORD, MOD_NONE)
             }
-            Token::Var | Token::KwMut | Token::Export | Token::Import | Token::As
-            | Token::Dynamic | Token::Private | Token::KwAsync | Token::KwFunction
+            Token::Var
+            | Token::KwConst
+            | Token::KwMut
+            | Token::Export
+            | Token::Import
+            | Token::Use
+            | Token::As
+            | Token::Dynamic
+            | Token::Private
+            | Token::KwAsync
+            | Token::KwFunction
             | Token::KwStruct => (TT_DECLARATION_KEYWORD, MOD_NONE),
-            Token::KwAwait | Token::KwReturn | Token::KwIf | Token::KwElse | Token::KwFor
-            | Token::KwIn | Token::KwBreak | Token::KwContinue | Token::KwTry
-            | Token::KwCatch | Token::KwCommand | Token::KwExec => (TT_KEYWORD, MOD_NONE),
-            Token::TypeStr | Token::TypeInt | Token::TypeFloat | Token::TypeBool
-            | Token::TypeSection | Token::TypeVoid | Token::TypeShell => {
-                (TT_TYPE, MOD_DEFAULT_LIBRARY)
-            }
+            Token::KwAwait
+            | Token::KwReturn
+            | Token::KwIf
+            | Token::KwElse
+            | Token::KwFor
+            | Token::KwWhile
+            | Token::KwLoop
+            | Token::KwIn
+            | Token::KwBreak
+            | Token::KwContinue
+            | Token::KwTry
+            | Token::KwCatch
+            | Token::ShellMarker
+            | Token::KwExec => (TT_KEYWORD, MOD_NONE),
+            Token::TypeStr
+            | Token::TypeInt
+            | Token::TypeFloat
+            | Token::TypeBool
+            | Token::TypeVoid
+            | Token::TypeShell => (TT_TYPE, MOD_DEFAULT_LIBRARY),
+            // `section` is retained by the lexer only so the parser can emit a
+            // migration diagnostic. The LSP must not present it as a live type.
+            Token::TypeSection => (TT_KEYWORD, MOD_NONE),
             Token::Ident(word) if SOFT_KEYWORDS.contains(&word.as_str()) => {
                 (TT_DECLARATION_KEYWORD, MOD_NONE)
             }
@@ -1321,7 +1382,7 @@ fn collect_language_words(source: &str, out: &mut Vec<RawToken>) {
     }
 }
 
-/// A `type [Name]{ ... }` declaration's own fields — property names, and a
+/// A `type Name{ ... }` declaration's own fields — property names, and a
 /// `Named(OtherType)` shape reference gets its own type/enum token (found by
 /// text search from the field's span, same "search near a known offset"
 /// pattern the rest of this file already uses — TypeField carries no
@@ -1374,30 +1435,34 @@ fn collect_type_fields_tokens(
                     out.push(tok);
                 }
             }
-            TypeFieldShape::Section(nested) => {
+            TypeFieldShape::InlineRecord(nested) => {
                 collect_type_fields_tokens(nested, source, kinds, out)
             }
         }
     }
 }
 
-/// Same idea as `collect_type_fields_tokens`, for `schema Name { ... }`
-/// field bodies (`SchemaFieldShape` has no `Named` variant, so there's no
-/// type-reference token to emit — just property names, recursively).
+/// Same idea as `collect_type_fields_tokens`, for `schema Name { ... }`.
+/// Schema fields carry ordinary Spar types, so named type references are
+/// classified through the same compiler type representation as normal code.
 fn collect_schema_fields_tokens(
     fields: &[spar::ast::SchemaField],
     source: &str,
+    kinds: &SemanticKinds,
     out: &mut Vec<RawToken>,
 ) {
     use spar::ast::SchemaFieldShape;
-    for f in fields {
-        if let Some(tok) =
-            find_ident_token(source, f.span.start, &f.name, TT_PROPERTY, MOD_DECLARATION)
-        {
-            out.push(tok);
+    for field in fields {
+        if let Some(token) = find_ident_token(
+            source,
+            field.span.start,
+            &field.name,
+            TT_PROPERTY,
+            MOD_DECLARATION,
+        ) {
+            out.push(token);
         }
-        if let SchemaFieldShape::Section(nested) = &f.shape {
-            collect_schema_fields_tokens(nested, source, out);
-        }
+        let SchemaFieldShape::Type(ty) = &field.shape;
+        collect_named_type_token(ty, source, field.span.start, kinds, out);
     }
 }

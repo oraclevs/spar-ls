@@ -3,18 +3,27 @@
 fn expr_span(expr: &spar::ast::Expr) -> &Span {
     use spar::ast::Expr;
     match expr {
-        Expr::Literal(l) => match l { spar::ast::Literal::Int(_) | spar::ast::Literal::Float(_) | spar::ast::Literal::Bool(_) => panic!("literal span is carried by its parent") },
+        Expr::Literal(l) => match l {
+            spar::ast::Literal::Int(_)
+            | spar::ast::Literal::UInt(_)
+            | spar::ast::Literal::FixedInt(_, _)
+            | spar::ast::Literal::FixedFloat(_)
+            | spar::ast::Literal::Float(_)
+            | spar::ast::Literal::Bool(_) => panic!("literal span is carried by its parent"),
+        },
         Expr::String(s) => &s.span,
         Expr::NamespaceRef(n) => &n.span,
         Expr::FnCall(f) => &f.span,
         Expr::BinaryOp(b) => &b.span,
-        Expr::List(_, s) | Expr::Grouped(_, s) | Expr::Object(_, s) => s,
+        Expr::List(_, s) | Expr::Tuple(_, s) | Expr::Grouped(_, s) | Expr::Object(_, s) => s,
         Expr::Call { span, .. }
+        | Expr::Match { span, .. }
         | Expr::Closure { span, .. }
         | Expr::Unary { span, .. }
         | Expr::Await { span, .. }
         | Expr::Comprehension { span, .. }
         | Expr::Index { span, .. }
+        | Expr::TupleField { span, .. }
         | Expr::FieldAccess { span, .. }
         | Expr::MethodCall { span, .. }
         | Expr::StructuredPipe { span, .. } => span,
@@ -27,31 +36,53 @@ fn expr_span(expr: &spar::ast::Expr) -> &Span {
 /// Find the smallest spanned expression containing the cursor. Literal nodes
 /// have no independent span in the AST, so their enclosing expression is used.
 fn find_expression_at_offset(program: &Program, offset: usize) -> Option<&spar::ast::Expr> {
-    use spar::ast::{Expr, FieldValue, ReturnValue, SectionItem, StringPart};
+    use spar::ast::{Expr, FieldValue, ObjectItem, ReturnValue, StringPart};
     fn search(e: &Expr, off: usize) -> Option<&Expr> {
-        let contains = !matches!(e, Expr::Literal(_)) && expr_span(e).start <= off && off <= expr_span(e).end;
-        if !contains { return None; }
+        let contains =
+            !matches!(e, Expr::Literal(_)) && expr_span(e).start <= off && off <= expr_span(e).end;
+        if !contains {
+            return None;
+        }
         let child = match e {
             Expr::BinaryOp(b) => search(&b.lhs, off).or_else(|| search(&b.rhs, off)),
-            Expr::Unary { operand, .. } | Expr::Grouped(operand, _) => search(operand, off),
+            Expr::Match { scrutinee, arms, .. } => search(scrutinee, off)
+                .or_else(|| arms.iter().find_map(|arm| search(&arm.body, off))),
+            Expr::Unary { operand, .. }
+            | Expr::Grouped(operand, _)
+            | Expr::TupleField { base: operand, .. } => search(operand, off),
             Expr::Await { value, .. } => search(value, off),
-            Expr::List(xs, _) => xs.iter().find_map(|x| search(x, off)),
+            Expr::List(xs, _) | Expr::Tuple(xs, _) => xs.iter().find_map(|x| search(x, off)),
             Expr::FnCall(f) => f.args.iter().find_map(|x| search(x, off)),
             Expr::Call { args, .. } => args.iter().find_map(|x| search(&x.value, off)),
-            Expr::Comprehension { source, body, .. } => search(source, off).or_else(|| search(body, off)),
+            Expr::Comprehension { source, body, .. } => {
+                search(source, off).or_else(|| search(body, off))
+            }
             Expr::Index { source, index, .. } => search(source, off).or_else(|| search(index, off)),
             Expr::FieldAccess { base, .. } => search(base, off),
             Expr::Closure { body, .. } => match body {
                 spar::ast::ClosureBody::Expr(body) => search(body, off),
                 spar::ast::ClosureBody::Block(body) => stmts(&body.stmts, off),
             },
-            Expr::MethodCall { receiver, args, .. } => search(receiver, off)
-                .or_else(|| args.iter().find_map(|arg| search(arg, off))),
+            Expr::MethodCall { receiver, args, .. } => {
+                search(receiver, off).or_else(|| args.iter().find_map(|arg| search(arg, off)))
+            }
             Expr::StructuredPipe { input, stage, .. } => {
                 search(input, off).or_else(|| search(stage, off))
             }
-            Expr::String(s) => s.parts.iter().find_map(|p| if let StringPart::Expr(x)=p { search(x,off) } else { None }),
-            Expr::Object(items, _) => items.iter().find_map(|i| match i { SectionItem::Field(f) => match &f.value { Some(FieldValue::Expr(x)) => search(x,off), _=>None }, SectionItem::Spread(s)=>search(&s.expr,off) }),
+            Expr::String(s) => s.parts.iter().find_map(|p| {
+                if let StringPart::Expr(x) = p {
+                    search(x, off)
+                } else {
+                    None
+                }
+            }),
+            Expr::Object(items, _) => items.iter().find_map(|i| match i {
+                ObjectItem::Field(f) => match &f.value {
+                    Some(FieldValue::Expr(x)) => search(x, off),
+                    _ => None,
+                },
+                ObjectItem::Spread(s) => search(&s.expr, off),
+            }),
             Expr::Literal(_)
             | Expr::NamespaceRef(_)
             | Expr::Shell(_)
@@ -62,30 +93,50 @@ fn find_expression_at_offset(program: &Program, offset: usize) -> Option<&spar::
     }
     fn stmts(ss: &[FuncStmt], off: usize) -> Option<&Expr> {
         ss.iter().find_map(|s| match s {
-            FuncStmt::LocalVar(v) => search(&v.value,off),
-            FuncStmt::Assignment { value, .. }
-            | FuncStmt::FieldAssignment { value, .. } => search(value, off),
+            FuncStmt::LocalVar(v) => search(&v.value, off),
+            FuncStmt::TupleBinding { value, .. } => search(value, off),
+            FuncStmt::Assignment { value, .. } | FuncStmt::FieldAssignment { value, .. } => {
+                search(value, off)
+            }
             FuncStmt::Expression(e, _) => search(e, off),
             FuncStmt::Break(_) | FuncStmt::Continue(_) => None,
             FuncStmt::Return(ReturnValue::Void, _) => None,
-            FuncStmt::Return(ReturnValue::Expr(e),_) => search(e,off),
-            FuncStmt::Return(ReturnValue::SectionBlock(fs),_) => fs.iter().find_map(|f|search(&f.value,off)),
-            FuncStmt::If(i) => search(&i.condition,off).or_else(||stmts(&i.then_stmts,off)).or_else(||stmts(&i.else_stmts,off)),
-            FuncStmt::For(statement) => search(&statement.iterable,off).or_else(||stmts(&statement.body,off)),
-            FuncStmt::Try(statement) => stmts(&statement.body, off)
-                .or_else(|| stmts(&statement.handler, off)),
+            FuncStmt::Return(ReturnValue::Expr(e), _) => search(e, off),
+            FuncStmt::If(i) => search(&i.condition, off)
+                .or_else(|| stmts(&i.then_stmts, off))
+                .or_else(|| stmts(&i.else_stmts, off)),
+            FuncStmt::For(statement) => {
+                search(&statement.iterable, off).or_else(|| stmts(&statement.body, off))
+            }
+            FuncStmt::While(statement) => statement
+                .condition
+                .as_ref()
+                .and_then(|condition| search(condition, off))
+                .or_else(|| stmts(&statement.body, off)),
+            FuncStmt::Try(statement) => {
+                stmts(&statement.body, off).or_else(|| stmts(&statement.handler, off))
+            }
         })
     }
     program.items.iter().find_map(|item| match item {
-        TopLevelItem::Var(v) => v.value.as_ref().and_then(|e|search(e,offset)),
-        TopLevelItem::Dynamic(v) => v.value.as_ref().and_then(|e|search(e,offset)),
-        TopLevelItem::Section(s) => s.items.iter().find_map(|i| match i { SectionItem::Field(f)=>match &f.value {Some(FieldValue::Expr(e))=>search(e,offset), _=>None}, SectionItem::Spread(s)=>search(&s.expr,offset)}),
-        TopLevelItem::Function(f) => stmts(&f.body.stmts,offset),
+        TopLevelItem::Var(v) => v.value.as_ref().and_then(|e| search(e, offset)),
+        TopLevelItem::Dynamic(v) => v.value.as_ref().and_then(|e| search(e, offset)),
+        TopLevelItem::Struct(s) => s.items.iter().find_map(|i| match i {
+            ObjectItem::Field(f) => match &f.value {
+                Some(FieldValue::Expr(e)) => search(e, offset),
+                _ => None,
+            },
+            ObjectItem::Spread(s) => search(&s.expr, offset),
+        }),
+        TopLevelItem::Function(f) => stmts(&f.body.stmts, offset),
         TopLevelItem::Impl(imp) => imp
             .methods
             .iter()
             .find_map(|method| stmts(&method.function.body.stmts, offset)),
-        TopLevelItem::FunctionGroup(g) => g.functions.iter().find_map(|f|stmts(&f.body.stmts,offset)),
+        TopLevelItem::FunctionGroup(g) => g
+            .functions
+            .iter()
+            .find_map(|f| stmts(&f.body.stmts, offset)),
         TopLevelItem::Statement(statement) => stmts(std::slice::from_ref(statement), offset),
         _ => None,
     })
@@ -103,8 +154,7 @@ pub fn find_if_at_offset(program: &Program, offset: usize) -> Option<bool> {
             }
             TopLevelItem::Impl(imp) => {
                 for method in &imp.methods {
-                    if let Some(has_else) =
-                        search_stmts_for_if(&method.function.body.stmts, offset)
+                    if let Some(has_else) = search_stmts_for_if(&method.function.body.stmts, offset)
                     {
                         return Some(has_else);
                     }
@@ -152,6 +202,8 @@ pub fn find_index_elem_type_at_offset(
 
     fn expr_index_elem(expr: &Expr, symbols: &SymbolTable, offset: usize) -> Option<SparType> {
         match expr {
+            Expr::Match { scrutinee, arms, .. } => expr_index_elem(scrutinee, symbols, offset)
+                .or_else(|| arms.iter().find_map(|arm| expr_index_elem(&arm.body, symbols, offset))),
             Expr::Index {
                 source,
                 index,
@@ -182,10 +234,12 @@ pub fn find_index_elem_type_at_offset(
                 .or_else(|| expr_index_elem(&b.rhs, symbols, offset)),
             Expr::Unary { operand, .. } => expr_index_elem(operand, symbols, offset),
             Expr::Await { value, .. } => expr_index_elem(value, symbols, offset),
-            Expr::List(items, _) => items
+            Expr::List(items, _) | Expr::Tuple(items, _) => items
                 .iter()
                 .find_map(|e| expr_index_elem(e, symbols, offset)),
-            Expr::Grouped(inner, _) => expr_index_elem(inner, symbols, offset),
+            Expr::Grouped(inner, _) | Expr::TupleField { base: inner, .. } => {
+                expr_index_elem(inner, symbols, offset)
+            }
             Expr::FnCall(fc) => fc
                 .args
                 .iter()
@@ -206,13 +260,13 @@ pub fn find_index_elem_type_at_offset(
                 })
             }
             Expr::Object(items, _) => {
-                use spar::ast::{FieldValue, SectionItem};
+                use spar::ast::{FieldValue, ObjectItem};
                 items.iter().find_map(|item| match item {
-                    SectionItem::Field(f) => match &f.value {
+                    ObjectItem::Field(f) => match &f.value {
                         Some(FieldValue::Expr(e)) => expr_index_elem(e, symbols, offset),
                         _ => None,
                     },
-                    SectionItem::Spread(sp) => expr_index_elem(&sp.expr, symbols, offset),
+                    ObjectItem::Spread(sp) => expr_index_elem(&sp.expr, symbols, offset),
                 })
             }
             Expr::FieldAccess { base, .. } => expr_index_elem(base, symbols, offset),
@@ -223,7 +277,10 @@ pub fn find_index_elem_type_at_offset(
                 }
             },
             Expr::MethodCall { receiver, args, .. } => expr_index_elem(receiver, symbols, offset)
-                .or_else(|| args.iter().find_map(|arg| expr_index_elem(arg, symbols, offset))),
+                .or_else(|| {
+                    args.iter()
+                        .find_map(|arg| expr_index_elem(arg, symbols, offset))
+                }),
             Expr::StructuredPipe { input, stage, .. } => expr_index_elem(input, symbols, offset)
                 .or_else(|| expr_index_elem(stage, symbols, offset)),
             Expr::Literal(_)
@@ -242,6 +299,11 @@ pub fn find_index_elem_type_at_offset(
         use spar::ast::ReturnValue;
         for stmt in stmts {
             match stmt {
+                FuncStmt::TupleBinding { value, .. } => {
+                    if let Some(t) = expr_index_elem(value, symbols, offset) {
+                        return Some(t);
+                    }
+                }
                 FuncStmt::LocalVar(lv) => {
                     if let Some(t) = expr_index_elem(&lv.value, symbols, offset) {
                         return Some(t);
@@ -252,13 +314,6 @@ pub fn find_index_elem_type_at_offset(
                     ReturnValue::Expr(e) => {
                         if let Some(t) = expr_index_elem(e, symbols, offset) {
                             return Some(t);
-                        }
-                    }
-                    ReturnValue::SectionBlock(fields) => {
-                        for rf in fields {
-                            if let Some(t) = expr_index_elem(&rf.value, symbols, offset) {
-                                return Some(t);
-                            }
                         }
                     }
                 },
@@ -275,6 +330,18 @@ pub fn find_index_elem_type_at_offset(
                 }
                 FuncStmt::For(statement) => {
                     if let Some(t) = expr_index_elem(&statement.iterable, symbols, offset) {
+                        return Some(t);
+                    }
+                    if let Some(t) = stmts_index_elem(&statement.body, symbols, offset) {
+                        return Some(t);
+                    }
+                }
+                FuncStmt::While(statement) => {
+                    if let Some(t) = statement
+                        .condition
+                        .as_ref()
+                        .and_then(|condition| expr_index_elem(condition, symbols, offset))
+                    {
                         return Some(t);
                     }
                     if let Some(t) = stmts_index_elem(&statement.body, symbols, offset) {
@@ -318,8 +385,7 @@ pub fn find_index_elem_type_at_offset(
             }
             TopLevelItem::Impl(imp) => {
                 for method in &imp.methods {
-                    if let Some(t) =
-                        stmts_index_elem(&method.function.body.stmts, symbols, offset)
+                    if let Some(t) = stmts_index_elem(&method.function.body.stmts, symbols, offset)
                     {
                         return Some(t);
                     }
@@ -340,38 +406,66 @@ pub fn find_index_elem_type_at_offset(
 
 // ── Hover formatters ──────────────────────────────────────────────────────────
 
-fn format_hover_global(name: &str, entry: &GlobalEntry) -> String {
+fn format_hover_global(
+    name: &str,
+    entry: &GlobalEntry,
+    constant: Option<&spar::ConfigValue>,
+) -> String {
     let ty_str = match entry {
-        GlobalEntry::Var {
-            ty,
-            optional,
-            exported,
-            ..
-        } => {
-            let base = format_spar_type(ty);
-            let opt_marker = if *optional { "?" } else { "" };
+        GlobalEntry::Var { ty, exported, .. } => {
             let export_prefix = if *exported { "export " } else { "" };
-            format!("{export_prefix}{}{opt_marker}", base)
+            format!("{export_prefix}{}", format_spar_type(ty))
         }
-        GlobalEntry::Dynamic { optional, .. } => {
-            if *optional {
-                "dynamic?".to_string()
-            } else {
-                "dynamic".to_string()
-            }
-        }
+        GlobalEntry::Dynamic { .. } => "dynamic".to_string(),
     };
-    format!("```spar\n(var) {}: {}\n```", name, ty_str)
+    match constant {
+        Some(value) => format!(
+            "```spar\n(const) {}: {} = {}\n```",
+            name,
+            ty_str,
+            const_display(value)
+        ),
+        None => format!("```spar\n(var) {}: {}\n```", name, ty_str),
+    }
 }
 
-fn format_hover_section(symbols: &SymbolTable, path: &[String], section: &SectionEntry) -> String {
-    let section_label = path.join(".");
-    let field_list: String = section
+/// A folded constant as it would be written in source.
+fn const_display(value: &spar::ConfigValue) -> String {
+    match value {
+        spar::ConfigValue::Int(v) => v.to_string(),
+        spar::ConfigValue::Float(v) => format!("{v:?}"),
+        spar::ConfigValue::Bool(v) => v.to_string(),
+        spar::ConfigValue::Str(v) => format!("{v:?}"),
+        _ => "…".to_string(),
+    }
+}
+
+/// A declaration's own file, when known — hover on a symbol imported from
+/// another file has no source text on hand to re-lex for `///` comments, so
+/// callers pass `None` there rather than risk re-lexing the wrong file.
+fn doc_suffix(source: Option<&str>, declaration_start: usize) -> String {
+    source
+        .and_then(|src| leading_documentation(src, declaration_start))
+        .map(|doc| format!("\n\n{}", doc))
+        .unwrap_or_default()
+}
+
+fn format_hover_struct(
+    symbols: &SymbolTable,
+    path: &[String],
+    struct_entry: &StructEntry,
+    source: Option<&str>,
+) -> String {
+    let struct_label = path.join(".");
+    let field_list: String = struct_entry
         .fields
         .iter()
         .map(|(name, fentry)| {
-            if fentry.ty == Some(SparType::Section) {
-                format!("  {}: section  // → {}::{}", name, section_label, name)
+            if fentry.ty == Some(SparType::InlineRecord) {
+                format!(
+                    "  {}: Record  // dynamic field of {}::{}",
+                    name, struct_label, name
+                )
             } else {
                 let ty_str = fentry
                     .ty
@@ -383,10 +477,15 @@ fn format_hover_section(symbols: &SymbolTable, path: &[String], section: &Sectio
         })
         .collect::<Vec<_>>()
         .join("\n");
-    format!("```spar\n[{}]{{\n{}\n}}\n```", section_label, field_list)
+    format!(
+        "```spar\nstruct {} {{\n{}\n}}\n```{}",
+        struct_label,
+        field_list,
+        doc_suffix(source, struct_entry.span.start)
+    )
 }
 
-fn format_hover_function(name: &str, entry: &FunctionEntry) -> String {
+fn format_hover_function(name: &str, entry: &FunctionEntry, source: Option<&str>) -> String {
     let params_str = entry
         .params
         .iter()
@@ -394,34 +493,45 @@ fn format_hover_function(name: &str, entry: &FunctionEntry) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     format!(
-        "```spar\nfunction {}({}) -> {}\n```",
+        "```spar\nfn {}({}) -> {}\n```{}",
         name,
         params_str,
-        format_spar_type(&entry.ret)
+        format_spar_type(&entry.ret),
+        doc_suffix(source, entry.span.start)
     )
 }
 
-fn format_hover_type(name: &str, entry: &TypeEntry) -> String {
+fn format_hover_type(name: &str, entry: &TypeEntry, source: &str) -> String {
     let field_list: String = entry
         .fields
         .iter()
-        .map(|f| {
-            format!(
-                "  {}{}: {}",
-                f.name,
-                if f.optional { "?" } else { "" },
-                format_type_field_shape(&f.shape)
-            )
-        })
+        .map(|f| format!("  {}: {}", f.name, format_type_field_shape(&f.shape)))
         .collect::<Vec<_>>()
         .join("\n");
-    format!("```spar\ntype [{name}] {{\n{field_list}\n}}\n```")
+    let parameters = if entry.type_parameters.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<{}>",
+            entry
+                .type_parameters
+                .iter()
+                .map(|parameter| parameter.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    format!(
+        "```spar\nstruct {name}{parameters} {{\n{field_list}\n}};\n```{}",
+        doc_suffix(Some(source), entry.span.start)
+    )
 }
 
-fn format_hover_enum(name: &str, entry: &EnumEntry) -> String {
+fn format_hover_enum(name: &str, entry: &EnumEntry, source: &str) -> String {
     format!(
-        "```spar\nenum {name} {{ {} }}\n```",
-        entry.variants.join(", ")
+        "```spar\nenum {name} {{ {} }}\n```{}",
+        entry.variants.join(", "),
+        doc_suffix(Some(source), entry.span.start)
     )
 }
 
@@ -429,7 +539,7 @@ fn format_hover_enum_variant(enum_name: &str, variant: &str) -> String {
     format!("```spar\n{enum_name}::{variant}  // variant of enum {enum_name}\n```")
 }
 
-/// `type [Name]`/`enum Name`/`functionGroup Name` — bare declaration hover,
+/// `type Name`/`enum Name`/`functionGroup Name` — bare declaration hover,
 /// or a qualified `Name::member` reference (`EnumName::Variant`,
 /// `GroupName::function`). Pulled out of the main `hover()` dispatch so it's
 /// directly unit-testable without a `SparLanguageServer`/`Client` instance.
@@ -440,10 +550,10 @@ fn hover_type_enum_group(
     word: &str,
 ) -> Option<String> {
     if let Some(entry) = symbols.types.get(word) {
-        return Some(format_hover_type(word, entry));
+        return Some(format_hover_type(word, entry, source));
     }
     if let Some(entry) = symbols.enums.get(word) {
-        return Some(format_hover_enum(word, entry));
+        return Some(format_hover_enum(word, entry, source));
     }
     if let Some(entry) = symbols.function_groups.get(word) {
         return Some(format_hover_function_group(word, entry));
@@ -459,7 +569,7 @@ fn hover_type_enum_group(
     }
     if let Some(entry) = symbols.function_groups.get(&prefix[0]) {
         if let Some(member) = entry.functions.get(word) {
-            return Some(format_hover_function(word, member));
+            return Some(format_hover_function(word, member, Some(source)));
         }
     }
     None
@@ -479,7 +589,7 @@ fn format_hover_function_group(name: &str, entry: &FunctionGroupEntry) -> String
                 .collect::<Vec<_>>()
                 .join(", ");
             format!(
-                "  function {member_name}({params}) -> {}",
+                "  fn {member_name}({params}) -> {}",
                 format_spar_type(&f.ret)
             )
         })
@@ -510,6 +620,7 @@ fn formatted_task_param(param: &spar::ast::TaskParam) -> String {
     let program = Program {
         is_schema_file: false,
         load_env: None,
+        no_env: false,
         shebang: None,
         items: vec![TopLevelItem::Task(Box::new(task.clone()))],
     };
@@ -541,6 +652,7 @@ fn format_hover_task(task: &spar::ast::TaskDecl) -> String {
         let program = Program {
             is_schema_file: false,
             load_env: None,
+            no_env: false,
             shebang: None,
             items: vec![TopLevelItem::Task(Box::new(description_task))],
         };
@@ -632,7 +744,8 @@ fn task_hover_at_offset(
     }
 
     let (task, _, _) = task_at_offset(program, source, offset)?;
-    let spar::ast::Expr::NamespaceRef(reference) = task_interpolation_at_offset(task, offset)? else {
+    let spar::ast::Expr::NamespaceRef(reference) = task_interpolation_at_offset(task, offset)?
+    else {
         return None;
     };
     if reference.segments.len() != 1 || reference.segments[0] != word {
@@ -643,7 +756,6 @@ fn task_hover_at_offset(
         .find(|param| param.name == word)
         .map(format_hover_task_param)
 }
-
 
 fn format_hover_indexed_method(symbol: &IndexedSymbol) -> Option<String> {
     let signature = symbol.signature.as_ref()?;
@@ -705,7 +817,7 @@ fn local_binding_hover_at(state: &DocumentState, pos: Position) -> Option<String
 /// Hover text for the optional shell / OS words in `run [shell] [os] { }`.
 fn run_header_hover(word: &str) -> Option<String> {
     let text = match word {
-        "spar" => "**spar** \u{2014} run this block with the native Spar shell language (the default). `${expr}`, `$HOME` and `$(cmd)` work as in `shell { }`; runs in-process on every OS.",
+        "spar" => "**spar** \u{2014} run this block with the native Spar shell language (the default). `${expr}`, `$HOME` and `$(cmd)` work as in a task body; runs in-process on every OS.",
         "bash" => "**bash** \u{2014} run this block with `bash -c`. The body is raw bash; `${expr}` still interpolates Spar values.",
         "linux" | "macos" | "windows" => {
             return Some(format!(

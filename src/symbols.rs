@@ -1,9 +1,9 @@
 // ── Standard document/workspace symbols ──────────────────────────────────────
 
 fn ident_range_in_span(source: &str, span: &Span, name: &str) -> Range {
-    let start = span.start.min(source.len());
-    let end = span.end.max(start).min(source.len());
-    let search_end = (end + 256).min(source.len());
+    let start = source.floor_char_boundary(span.start.min(source.len()));
+    let end = source.floor_char_boundary(span.end.max(start).min(source.len()));
+    let search_end = source.floor_char_boundary((end + 256).min(source.len()));
     let haystack = &source[start..search_end];
     let relative = haystack.find(name).unwrap_or(0);
     let ident_start = start + relative;
@@ -57,12 +57,12 @@ fn document_symbol(
     }
 }
 
-fn field_document_symbols(source: &str, items: &[spar::ast::SectionItem]) -> Vec<DocumentSymbol> {
+fn field_document_symbols(source: &str, items: &[spar::ast::ObjectItem]) -> Vec<DocumentSymbol> {
     let mut out = Vec::new();
     for item in items {
-        let spar::ast::SectionItem::Field(field) = item else { continue; };
+        let spar::ast::ObjectItem::Field(field) = item else { continue; };
         let children = match &field.value {
-            Some(spar::ast::FieldValue::Nested(items)) => field_document_symbols(source, items),
+            Some(spar::ast::FieldValue::Object(items)) => field_document_symbols(source, items),
             _ => Vec::new(),
         };
         out.push(document_symbol(
@@ -88,7 +88,7 @@ fn document_symbols(state: &DocumentState) -> Vec<DocumentSymbol> {
             TopLevelItem::Var(var) => out.push(document_symbol(
                 &state.source,
                 var.name.clone(),
-                SymbolKind::VARIABLE,
+                if var.is_const { SymbolKind::CONSTANT } else { SymbolKind::VARIABLE },
                 &var.span,
                 None,
                 Some(format_spar_type(&var.ty)),
@@ -103,6 +103,26 @@ fn document_symbols(state: &DocumentState) -> Vec<DocumentSymbol> {
                 Some("dynamic".to_string()),
                 Vec::new(),
             )),
+            TopLevelItem::Trait(decl) => {
+                let children = decl.methods.iter().map(|method| document_symbol(
+                    &state.source,
+                    method.function.name.clone(),
+                    SymbolKind::METHOD,
+                    &method.function.span,
+                    Some(&method.function.name_span),
+                    Some(format!("-> {}", format_spar_type(&method.function.ret))),
+                    Vec::new(),
+                )).collect();
+                out.push(document_symbol(
+                    &state.source,
+                    decl.name.clone(),
+                    SymbolKind::INTERFACE,
+                    &decl.span,
+                    Some(&decl.name_span),
+                    Some("trait".to_string()),
+                    children,
+                ));
+            }
             TopLevelItem::Impl(imp) => {
                 let target = format_spar_type(&imp.target);
                 let children = imp
@@ -189,7 +209,7 @@ fn document_symbols(state: &DocumentState) -> Vec<DocumentSymbol> {
             TopLevelItem::Enum(decl) => {
                 let children = decl.variants.iter().map(|variant| document_symbol(
                     &state.source,
-                    variant.clone(),
+                    variant.name.clone(),
                     SymbolKind::ENUM_MEMBER,
                     &decl.span,
                     None,
@@ -206,16 +226,15 @@ fn document_symbols(state: &DocumentState) -> Vec<DocumentSymbol> {
                     children,
                 ));
             }
-            TopLevelItem::Section(section) => {
-                let name = section.path.join("::");
+            TopLevelItem::Struct(decl) => {
                 out.push(document_symbol(
                     &state.source,
-                    name,
-                    SymbolKind::MODULE,
-                    &section.span,
+                    decl.name.clone(),
+                    SymbolKind::STRUCT,
+                    &decl.span,
                     None,
-                    Some("section".to_string()),
-                    field_document_symbols(&state.source, &section.items),
+                    Some("struct".to_string()),
+                    field_document_symbols(&state.source, &decl.items),
                 ));
             }
             TopLevelItem::FunctionGroup(group) => {
@@ -259,7 +278,7 @@ fn document_symbols(state: &DocumentState) -> Vec<DocumentSymbol> {
                 ));
             }
             TopLevelItem::Import(_)
-            | TopLevelItem::SchemaSection(_)
+            | TopLevelItem::Schema(_)
             | TopLevelItem::SchemaFrom(_)
             | TopLevelItem::Statement(_) => {}
         }
@@ -308,4 +327,18 @@ fn workspace_symbols(index: &WorkspaceIndex, query: &str) -> Vec<SymbolInformati
         location: Location { uri: symbol.uri.clone(), range: symbol.range },
         container_name: symbol.container_name.clone(),
     }).collect()
+}
+
+#[cfg(test)]
+mod multibyte_symbol_tests {
+    use super::*;
+
+    #[test]
+    fn ident_range_survives_multibyte_char_at_search_boundary() {
+        // `\u{e0a0}` spans bytes 255..258, so `end + 256` lands inside it.
+        let source = format!("{}\u{e0a0}{}", "a".repeat(255), "b".repeat(10));
+        let span = Span { start: 0, end: 0, line: 1, col: 1, file: 0 };
+        let _ = ident_range_in_span(&source, &span, "main");
+        assert_eq!(byte_offset_to_lsp_position("a\u{e0a0}", 2).line, 0);
+    }
 }
