@@ -126,9 +126,15 @@ fn package_import_path_labels(base_dir: &std::path::Path, prefix: &str) -> Vec<S
     } else {
         module_root.join(dir_prefix)
     };
+    if !search_dir.canonicalize().ok().is_some_and(|path| {
+        module_root.canonicalize().ok().is_some_and(|root| path.starts_with(root))
+    }) {
+        return labels;
+    }
     if let Ok(entries) = std::fs::read_dir(search_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
+            if entry.file_type().ok().is_none_or(|kind| kind.is_symlink()) { continue; }
             let Some(name) = path.file_name().and_then(|name| name.to_str()) else { continue; };
             if !name.starts_with(leaf_prefix) { continue; }
             if path.is_dir() {
@@ -147,6 +153,11 @@ fn import_path_completion_items(
     prefix: &str,
     package: bool,
 ) -> Vec<CompletionItem> {
+    let prefix = prefix.replace("::", "/");
+    let prefix = prefix.as_str();
+    if prefix.starts_with('/') || prefix.split('/').any(|segment| segment == ".." || segment == ".") {
+        return Vec::new();
+    }
     let mut labels = Vec::<String>::new();
     if package {
         if prefix.is_empty() || "std".starts_with(prefix) || prefix.starts_with("std/") {
@@ -163,35 +174,59 @@ fn import_path_completion_items(
             Some(index) => (&prefix[..=index], &prefix[index + 1..]),
             None => ("", prefix),
         };
-        let search_dir = if dir_prefix.is_empty() {
-            base_dir.to_path_buf()
-        } else {
-            base_dir.join(dir_prefix)
+        let candidate = spar::ast::ImportDecl {
+            path: format!("{dir_prefix}__spar_completion__"),
+            package: false,
+            path_or_symbol: false,
+            kind: spar::ast::ImportKind::Bare(None),
+            span: spar::Span::dummy(),
         };
+        let search_dir = spar::loader::ImportLoader::new(base_dir)
+            .resolve_import(&candidate).ok()
+            .and_then(|resolved| resolved.path.parent().map(std::path::Path::to_path_buf));
+        if let Some(search_dir) = search_dir {
         if let Ok(entries) = std::fs::read_dir(search_dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
+                if entry.file_type().ok().is_none_or(|kind| kind.is_symlink()) { continue; }
                 let Some(name) = path.file_name().and_then(|name| name.to_str()) else { continue; };
                 if !name.starts_with(leaf_prefix) { continue; }
                 if path.is_dir() {
                     labels.push(format!("{dir_prefix}{name}/"));
                 } else if path.extension().and_then(|ext| ext.to_str()) == Some("spar") {
-                    labels.push(format!("{dir_prefix}{name}"));
+                    let stem = path.file_stem().and_then(|stem| stem.to_str()).unwrap_or(name);
+                    labels.push(format!("{dir_prefix}{stem}"));
                 }
             }
+        }
         }
     }
     labels.sort();
     labels.dedup();
-    labels
+    let mut items = labels
         .into_iter()
         .map(|label| CompletionItem {
-            label: label.clone(),
+            label: label.replace('/', "::"),
             kind: Some(CompletionItemKind::MODULE),
-            insert_text: Some(label),
+            insert_text: Some(label.replace('/', "::")),
             ..Default::default()
         })
-        .collect()
+        .collect::<Vec<_>>();
+    if let Some((module, leaf)) = prefix.rsplit_once('/') {
+        let module_is_file = package || spar::loader::ImportLoader::new(base_dir).resolve_import(&spar::ast::ImportDecl {
+            path: module.into(), package: false, path_or_symbol: false,
+            kind: spar::ast::ImportKind::Bare(None), span: spar::Span::dummy(),
+        }).is_ok_and(|resolved| resolved.path.is_file());
+        if module_is_file {
+        if let Some(exports) = selective_import_completion_items(base_dir, module, package, false, &HashSet::new()) {
+            for mut export in exports.into_iter().filter(|item| item.label.starts_with(leaf)) {
+                export.insert_text = Some(format!("{}::{}", module.replace('/', "::"), export.label));
+                items.push(export);
+            }
+        }
+        }
+    }
+    items
 }
 
 fn enrich_completion_from_index(
@@ -221,54 +256,4 @@ fn enrich_completion_from_index(
         }));
     }
     item
-}
-
-/// `import pkg { | ` before any `from "..."` exists: list exports of every
-/// bundled std module, and add the `from "<module>"` clause when one is picked.
-fn import_export_discovery_items(
-    base_dir: &std::path::Path,
-    package: bool,
-    type_only: bool,
-    already: &HashSet<String>,
-    source: &str,
-    _cursor: usize,
-    close_at: Option<usize>,
-) -> Vec<CompletionItem> {
-    if !package {
-        return Vec::new();
-    }
-    let mut items = Vec::new();
-    for module in spar::bundled_stdlib_module_names() {
-        if module == "std" || module == "std/prelude" {
-            continue;
-        }
-        let Some(module_items) =
-            selective_import_completion_items(base_dir, &module, true, type_only, already)
-        else {
-            continue;
-        };
-        for mut item in module_items {
-            let name = item.label.clone();
-            item.detail = Some(module.clone());
-            match close_at {
-                Some(close) => {
-                    // Names go inside the braces; the clause goes right after `}`.
-                    item.insert_text = Some(name);
-                    let position = byte_offset_to_lsp_position(source, close + 1);
-                    item.additional_text_edits = Some(vec![TextEdit {
-                        range: Range { start: position, end: position },
-                        new_text: format!(" from \"{module}\""),
-                    }]);
-                }
-                None => {
-                    // No closing brace yet: complete the whole statement.
-                    item.insert_text = Some(format!("{name} }} from \"{module}\";"));
-                    item.additional_text_edits = None;
-                }
-            }
-            items.push(item);
-        }
-    }
-    items.sort_by(|a, b| a.label.cmp(&b.label).then_with(|| a.detail.cmp(&b.detail)));
-    items
 }

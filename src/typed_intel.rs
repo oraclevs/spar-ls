@@ -59,14 +59,14 @@ fn describe_callable(name: &str, params: &[spar::SemanticParameter], ret: &SparT
 
 fn method_doc(name: &str) -> Option<&'static str> {
     Some(match name {
-        "asStr" => "Reads a dynamic (`Record`) value as `str`; fails at runtime if it is not a string.",
+        "asStr" => "Reads a dynamic (`Record`) value as `string`; fails at runtime if it is not a string.",
         "asInt" => "Reads a dynamic (`Record`) value as `int`; fails at runtime if it is not an integer.",
         "asFloat" => "Reads a dynamic (`Record`) value as `float`.",
         "asBool" => "Reads a dynamic (`Record`) value as `bool`.",
         "asList" => "Reads a dynamic (`Record`) value as a list of dynamic values.",
-        "typeName" => "The runtime type name of a dynamic value (`\"str\"`, `\"int\"`, `\"list\"`, ...).",
+        "typeName" => "The runtime type name of a dynamic value (`\"string\"`, `\"int\"`, `\"list\"`, ...).",
         "append" => "Adds a value to the end of the list (the list variable must be `mut`).",
-        "length" => "Number of elements (list, map) or characters (str).",
+        "length" => "Number of elements (list, map) or characters (string).",
         _ => return None,
     })
 }

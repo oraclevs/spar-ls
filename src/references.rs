@@ -106,6 +106,12 @@ fn collect_shell_expr_refs(shell: &spar::ast::ShellExpr, target: RefTarget, out:
 fn collect_expr_refs(expr: &spar::ast::Expr, target: RefTarget, out: &mut Vec<Span>) {
     use spar::ast::{Expr, StringPart};
     match expr {
+        Expr::Match { scrutinee, arms, .. } => {
+            collect_expr_refs(scrutinee, target.clone(), out);
+            for arm in arms {
+                collect_expr_refs(&arm.body, target.clone(), out);
+            }
+        }
         // A namespace-qualified call (`alias::make(...)`) parses its whole
         // `name` as one compound `"alias::make"` string — not as
         // `NamespaceRef` segments the way a bare reference does — with
@@ -318,6 +324,7 @@ fn collect_program_refs(program: &Program, target: RefTarget, out: &mut Vec<Span
                     collect_stmts_refs(&method.function.body.stmts, target, out);
                 }
             }
+            TL::Trait(_) => {}
             TL::FunctionGroup(gd) => {
                 for f in &gd.functions {
                     collect_stmts_refs(&f.body.stmts, target, out);
@@ -351,6 +358,11 @@ fn collect_program_refs(program: &Program, target: RefTarget, out: &mut Vec<Span
                         if dependency.name == word {
                             out.push(dependency.span.clone());
                         }
+                    }
+                }
+                for dependency in &td.depends_on {
+                    for argument in &dependency.args {
+                        collect_expr_refs(&argument.value, target, out);
                     }
                 }
                 for (_, value) in &td.env {
@@ -430,6 +442,7 @@ enum SpliceRelationship {
     /// anything else is an unrelated same-named local symbol, not a
     /// reference to the thing being searched for.
     Named(Vec<String>),
+    Wildcard,
 }
 
 /// Whichever alias (if any) `state`'s file uses to import `defining_file`,
@@ -493,6 +506,7 @@ fn import_relationship(
                 None,
                 SpliceRelationship::Named(items.iter().map(|i| i.name.clone()).collect()),
             ),
+            ImportKind::Wildcard => (None, SpliceRelationship::Wildcard),
             ImportKind::Aliased(_) | ImportKind::Bare(_) | ImportKind::Schema => (None, SpliceRelationship::None),
         };
     }
@@ -552,6 +566,7 @@ fn compute_references(
             }
             let is_spliced = match &splice {
                 SpliceRelationship::Named(names) => names.iter().any(|n| n == word),
+                SpliceRelationship::Wildcard => true,
                 SpliceRelationship::None => false,
             };
             if is_spliced {
@@ -810,6 +825,12 @@ fn collect_local_bindings_from_expr(
 ) {
     use spar::ast::{ClosureBody, Expr, FieldValue, ObjectItem, StringPart};
     match expr {
+        Expr::Match { scrutinee, arms, .. } => {
+            collect_local_bindings_from_expr(source, masked, scrutinee, out);
+            for arm in arms {
+                collect_local_bindings_from_expr(source, masked, &arm.body, out);
+            }
+        }
         Expr::Closure {
             params, body, span, ..
         } => {
@@ -1134,6 +1155,7 @@ fn local_bindings(state: &DocumentState) -> Vec<LocalBinding> {
                 );
             }
             TopLevelItem::Struct(_)
+            | TopLevelItem::Trait(_)
             | TopLevelItem::Schema(_)
             | TopLevelItem::Type(_)
             | TopLevelItem::SchemaFrom(_)

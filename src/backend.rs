@@ -9,6 +9,21 @@ struct SparLanguageServer {
     client_features: Mutex<ClientFeatureSupport>,
 }
 
+#[cfg(test)]
+mod editor_evaluation_tests {
+    use super::*;
+
+    #[test]
+    fn document_analysis_never_evaluates_source() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(!SparLanguageServer::compile_options(root.path()).evaluate);
+        assert!(!SparLanguageServer::compile_options_for_path(&root.path().join("main.spar")).evaluate);
+        let state = SparLanguageServer::analyze("var sparOutput: Record = { answer: 42; };", root.path());
+        assert!(state.errors.is_empty(), "{:#?}", state.errors);
+        assert!(state.result.is_none());
+    }
+}
+
 impl SparLanguageServer {
     fn attach_package_locator(
         options: &mut CompileOptions,
@@ -47,6 +62,7 @@ impl SparLanguageServer {
     fn compile_options(base_dir: &std::path::Path) -> CompileOptions {
         let mut options = CompileOptions {
             base_dir: base_dir.to_path_buf(),
+            evaluate: false,
             ..CompileOptions::default()
         };
         let _ = Self::attach_package_locator(&mut options, base_dir);
@@ -57,6 +73,7 @@ impl SparLanguageServer {
         path: &std::path::Path,
     ) -> (CompileOptions, Option<String>) {
         let mut options = CompileOptions::for_path(path);
+        options.evaluate = false;
         let error = Self::attach_package_locator(
             &mut options,
             path.parent().unwrap_or(std::path::Path::new(".")),
@@ -141,6 +158,7 @@ impl SparLanguageServer {
                     let spar::ast::TopLevelItem::Import(decl) = item else {
                         continue;
                     };
+                    let decl = resolution_loader.normalize_import(&decl).unwrap_or(decl);
                     if matches!(
                         decl.kind,
                         spar::ast::ImportKind::Aliased(_)

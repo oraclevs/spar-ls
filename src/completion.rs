@@ -18,6 +18,9 @@ fn package_metadata_completion_items(
 ) -> Option<Vec<CompletionItem>> {
     let file_name = path.file_name()?.to_str()?;
     let prefix = source.get(..offset)?;
+    if file_name == spar::package::PACKAGE_MANIFEST_FILE {
+        return record_manifest_completion(prefix);
+    }
     let (struct_at, manifest_struct) = [
         "Package",
         "Dependencies",
@@ -66,7 +69,7 @@ fn package_metadata_completion_items(
                     insert_text: Some(match *ty {
                         "bool" => format!("{key}: bool = ${{1|true,false|}};"),
                         "int" => format!("{key}: int = ${{1:1}};"),
-                        _ => format!("{key}: str = \"$1\";"),
+                        _ => format!("{key}: string = \"$1\";"),
                     }),
                     insert_text_format: Some(InsertTextFormat::SNIPPET),
                     ..Default::default()
@@ -86,54 +89,54 @@ fn package_metadata_completion_items(
             ("entry", "entry: \"${1:src/main.spar}\";"),
         ],
         (spar::package::PACKAGE_MANIFEST_FILE, "Native") => &[
-            ("module", "module: str = \"${1:nativeModule}\";"),
-            ("abi", "abi: str = \"spar-native-1\";"),
+            ("module", "module: string = \"${1:nativeModule}\";"),
+            ("abi", "abi: string = \"spar-native-1\";"),
             (
                 "capabilities",
-                "capabilities: str = \"${1:strings,bytes,resources}\";",
+                "capabilities: string = \"${1:strings,bytes,resources}\";",
             ),
             (
                 "interface",
-                "interface: str = \"${1:native/interface.json}\";",
+                "interface: string = \"${1:native/interface.json}\";",
             ),
             (
                 "linuxX8664Gnu",
-                "linuxX8664Gnu: str = \"${1:native/linux_x86_64_gnu/module.so}\";",
+                "linuxX8664Gnu: string = \"${1:native/linux_x86_64_gnu/module.so}\";",
             ),
             (
                 "linuxX8664Musl",
-                "linuxX8664Musl: str = \"${1:native/linux_x86_64_musl/module.so}\";",
+                "linuxX8664Musl: string = \"${1:native/linux_x86_64_musl/module.so}\";",
             ),
             (
                 "linuxAarch64Gnu",
-                "linuxAarch64Gnu: str = \"${1:native/linux_aarch64_gnu/module.so}\";",
+                "linuxAarch64Gnu: string = \"${1:native/linux_aarch64_gnu/module.so}\";",
             ),
             (
                 "macosX8664",
-                "macosX8664: str = \"${1:native/macos_x86_64/module.dylib}\";",
+                "macosX8664: string = \"${1:native/macos_x86_64/module.dylib}\";",
             ),
             (
                 "macosAarch64",
-                "macosAarch64: str = \"${1:native/macos_aarch64/module.dylib}\";",
+                "macosAarch64: string = \"${1:native/macos_aarch64/module.dylib}\";",
             ),
             (
                 "windowsX8664Msvc",
-                "windowsX8664Msvc: str = \"${1:native/windows_x86_64_msvc/module.dll}\";",
+                "windowsX8664Msvc: string = \"${1:native/windows_x86_64_msvc/module.dll}\";",
             ),
         ],
         (spar::package::PACKAGE_MANIFEST_FILE, "Dependencies") => &[
             (
                 "github dependency",
-                "${1:alias}: str = \"github:${2:owner/repository@1.0.0}\";",
+                "${1:alias}: string = \"github:${2:owner/repository@1.0.0}\";",
             ),
             (
                 "local dependency",
-                "${1:alias}: str = \"path:${2:../package}\";",
+                "${1:alias}: string = \"path:${2:../package}\";",
             ),
         ],
         (spar::package::PACKAGE_MANIFEST_FILE, "Overrides") => &[(
             "local override",
-            "${1:alias}: str = \"path:${2:../package}\";",
+            "${1:alias}: string = \"path:${2:../package}\";",
         )],
         (spar::package::PACKAGE_LOCK_FILE, "Lock") => &[
             ("formatVersion", "formatVersion: 1;"),
@@ -159,7 +162,70 @@ fn package_metadata_completion_items(
     )
 }
 
-/// Hover docs for a key inside `struct Runtime` of a `spar.package.spar`.
+fn record_manifest_completion(prefix: &str) -> Option<Vec<CompletionItem>> {
+    let manifest = &prefix[prefix.rfind("var sparConfig: Record")?..];
+    let depth = manifest.chars().fold(0i32, |depth, ch| match ch { '{' => depth + 1, '}' => depth - 1, _ => depth });
+    if depth < 1 { return None; }
+    let line = prefix.rsplit_once('\n').map_or(prefix, |(_, line)| line);
+    if depth == 1 {
+        if line.contains("kind:") { return Some(value_items(&["application", "library", "config"])); }
+        return Some(spar::package::metadata::MANIFEST_FIELDS.iter()
+            .filter(|field| !manifest.contains(&format!("{}:", field.name)))
+            .map(|field| CompletionItem {
+                label: field.name.into(),
+                kind: Some(CompletionItemKind::FIELD),
+                detail: Some(field.ty.into()),
+                documentation: Some(Documentation::String(field.docs.into())),
+                insert_text: Some(match field.ty {
+                    "string" => format!("{}: \"$1\";", field.name),
+                    _ => format!("{}: {{ $1 }};", field.name),
+                }),
+                insert_text_format: Some(InsertTextFormat::SNIPPET),
+                ..Default::default()
+            }).collect());
+    }
+    let open = manifest.rfind('{')?;
+    let section = manifest[..open].trim_end().strip_suffix(':')?.split_whitespace().last()?;
+    if section == "native" {
+        return Some(["module", "abi", "capabilities", "interface"]
+            .into_iter()
+            .chain(spar::package::manifest::NATIVE_TARGETS.iter().copied())
+            .filter(|name| !manifest[open..].contains(&format!("{name}:")))
+            .map(|name| CompletionItem {
+                label: name.into(),
+                kind: Some(CompletionItemKind::FIELD),
+                detail: Some("string".into()),
+                insert_text: Some(format!("{name}: \"$1\";")),
+                insert_text_format: Some(InsertTextFormat::SNIPPET),
+                ..Default::default()
+            })
+            .collect());
+    }
+    if section == "runtime" {
+        if let Some((_, "bool", _, _)) = spar::runtime_config::KEYS.iter().find(|(key, ..)| line.trim_start().starts_with(&format!("{key}:"))) {
+            return Some(value_items(&["true", "false"]));
+        }
+        return Some(spar::runtime_config::KEYS.iter()
+            .filter(|(key, ..)| !manifest[open..].contains(&format!("{key}:")))
+            .map(|(key, ty, _, doc)| CompletionItem {
+                label: (*key).into(), kind: Some(CompletionItemKind::FIELD),
+                detail: Some((*ty).into()), documentation: Some(Documentation::String((*doc).into())),
+                insert_text: Some(format!("{key}: $1;")), insert_text_format: Some(InsertTextFormat::SNIPPET),
+                ..Default::default()
+            }).collect());
+    }
+    if section == "env" && line.contains("getEnvOr(") {
+        return Some(["key", "fallback"].into_iter().filter(|name| !line.contains(&format!("{name}:"))).map(|name| CompletionItem {
+            label: name.into(), kind: Some(CompletionItemKind::PROPERTY),
+            detail: Some(if name == "key" { "string" } else { "scalar matching the env value" }.into()),
+            insert_text: Some(format!("{name}:$1")), insert_text_format: Some(InsertTextFormat::SNIPPET),
+            ..Default::default()
+        }).collect());
+    }
+    None
+}
+
+/// Hover docs for a key inside `sparConfig.runtime`.
 pub(crate) fn runtime_key_hover_at(
     path: &std::path::Path,
     source: &str,
@@ -169,7 +235,11 @@ pub(crate) fn runtime_key_hover_at(
         return None;
     }
     let prefix = source.get(..offset.min(source.len()))?;
-    let struct_at = prefix.rfind("struct Runtime")?;
+    let manifest_at = prefix.rfind("var sparConfig: Record")?;
+    let struct_at = prefix.rfind("runtime:")?;
+    if struct_at < manifest_at {
+        return None;
+    }
     let struct_prefix = &prefix[struct_at..];
     if struct_prefix.matches('{').count() <= struct_prefix.matches('}').count() {
         return None;
@@ -726,6 +796,7 @@ fn top_level_start(item: &TopLevelItem) -> usize {
         TopLevelItem::Var(d) => d.span.start,
         TopLevelItem::Dynamic(d) => d.span.start,
         TopLevelItem::Struct(d) => d.span.start,
+        TopLevelItem::Trait(d) => d.span.start,
         TopLevelItem::Impl(d) => d.span.start,
         TopLevelItem::Function(d) => d.span.start,
         TopLevelItem::Schema(d) => d.span.start,

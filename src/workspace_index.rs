@@ -183,7 +183,7 @@ struct WorkspaceIndex {
 }
 
 fn byte_offset_to_lsp_position(source: &str, offset: usize) -> Position {
-    let clamped = offset.min(source.len());
+    let clamped = source.floor_char_boundary(offset.min(source.len()));
     let mut line = 0u32;
     let mut line_start = 0usize;
     for (index, ch) in source.char_indices() {
@@ -247,7 +247,7 @@ fn impl_owner_name(ty: &spar::ast::SparType) -> Option<String> {
     match ty {
         spar::ast::SparType::Named(name) => Some(name.clone()),
         spar::ast::SparType::Applied { name, .. } => Some(name.clone()),
-        spar::ast::SparType::Str => Some("str".to_string()),
+        spar::ast::SparType::Str => Some("string".to_string()),
         spar::ast::SparType::Int => Some("int".to_string()),
         spar::ast::SparType::Float => Some("float".to_string()),
         spar::ast::SparType::Bool => Some("bool".to_string()),
@@ -655,7 +655,7 @@ impl WorkspaceIndex {
         }
 
         for (enum_name, decl) in &raw_enums {
-            for variant in &decl.variants {
+            for variant in decl.variants.iter().map(|variant| &variant.name) {
                 let range = ident_range_in_span(&state.source, &decl.span, variant);
                 push_symbol(IndexedSymbol {
                     id: SymbolId(format!("{}#enum-variant:{enum_name}::{variant}", uri)),

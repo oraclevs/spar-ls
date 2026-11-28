@@ -315,7 +315,7 @@ fn decoder_completion_items(source: &str, offset: usize) -> Option<Vec<Completio
                         spar::DecoderOptionKind::Bool => "bool",
                         spar::DecoderOptionKind::Integer => "int",
                         spar::DecoderOptionKind::Float => "float",
-                        spar::DecoderOptionKind::String => "str",
+                        spar::DecoderOptionKind::String => "string",
                         spar::DecoderOptionKind::Enum => "enum",
                     };
                     decoder_option_completion_item(&option.name, kind, &option.description)

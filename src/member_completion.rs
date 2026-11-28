@@ -25,9 +25,14 @@ fn completion_item_from_intel(item: spar::intel::IntelItem) -> CompletionItem {
     };
     // An empty insert text means "insert the label": the editor gets no override.
     let insert_text = (!item.insert_text.is_empty()).then(|| item.insert_text.clone());
-    let insert_text_format = (insert_text.is_some()
-        && matches!(item.kind, IntelKind::Function | IntelKind::Method))
-    .then_some(InsertTextFormat::PLAIN_TEXT);
+    let insert_text_format = match item.kind {
+        IntelKind::Function | IntelKind::Method => {
+            insert_text.is_some().then_some(InsertTextFormat::PLAIN_TEXT)
+        }
+        // payload variants insert `Name(field: $1, ...)` with tab stops
+        IntelKind::EnumMember => insert_text.is_some().then_some(InsertTextFormat::SNIPPET),
+        _ => None,
+    };
     CompletionItem {
         label: item.label,
         kind: Some(kind),

@@ -5,6 +5,9 @@ fn expr_span(expr: &spar::ast::Expr) -> &Span {
     match expr {
         Expr::Literal(l) => match l {
             spar::ast::Literal::Int(_)
+            | spar::ast::Literal::UInt(_)
+            | spar::ast::Literal::FixedInt(_, _)
+            | spar::ast::Literal::FixedFloat(_)
             | spar::ast::Literal::Float(_)
             | spar::ast::Literal::Bool(_) => panic!("literal span is carried by its parent"),
         },
@@ -14,6 +17,7 @@ fn expr_span(expr: &spar::ast::Expr) -> &Span {
         Expr::BinaryOp(b) => &b.span,
         Expr::List(_, s) | Expr::Tuple(_, s) | Expr::Grouped(_, s) | Expr::Object(_, s) => s,
         Expr::Call { span, .. }
+        | Expr::Match { span, .. }
         | Expr::Closure { span, .. }
         | Expr::Unary { span, .. }
         | Expr::Await { span, .. }
@@ -41,6 +45,8 @@ fn find_expression_at_offset(program: &Program, offset: usize) -> Option<&spar::
         }
         let child = match e {
             Expr::BinaryOp(b) => search(&b.lhs, off).or_else(|| search(&b.rhs, off)),
+            Expr::Match { scrutinee, arms, .. } => search(scrutinee, off)
+                .or_else(|| arms.iter().find_map(|arm| search(&arm.body, off))),
             Expr::Unary { operand, .. }
             | Expr::Grouped(operand, _)
             | Expr::TupleField { base: operand, .. } => search(operand, off),
@@ -196,6 +202,8 @@ pub fn find_index_elem_type_at_offset(
 
     fn expr_index_elem(expr: &Expr, symbols: &SymbolTable, offset: usize) -> Option<SparType> {
         match expr {
+            Expr::Match { scrutinee, arms, .. } => expr_index_elem(scrutinee, symbols, offset)
+                .or_else(|| arms.iter().find_map(|arm| expr_index_elem(&arm.body, symbols, offset))),
             Expr::Index {
                 source,
                 index,
@@ -612,6 +620,7 @@ fn formatted_task_param(param: &spar::ast::TaskParam) -> String {
     let program = Program {
         is_schema_file: false,
         load_env: None,
+        no_env: false,
         shebang: None,
         items: vec![TopLevelItem::Task(Box::new(task.clone()))],
     };
@@ -643,6 +652,7 @@ fn format_hover_task(task: &spar::ast::TaskDecl) -> String {
         let program = Program {
             is_schema_file: false,
             load_env: None,
+            no_env: false,
             shebang: None,
             items: vec![TopLevelItem::Task(Box::new(description_task))],
         };

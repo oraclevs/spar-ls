@@ -1419,7 +1419,7 @@ mod tests {
     fn interpolation_in_native_and_bash_bodies_offers_only_task_params() {
         for header in ["run", "run bash"] {
             let marked = format!(
-                "var region: str = \"w\";\ntask Deploy(environment: str, *extra: str) {{\n    {header} {{ echo ${{|"
+                "var region: string = \"w\";\ntask Deploy(environment: string, *extra: string) {{\n    {header} {{ echo ${{|"
             );
             let labels = task_labels_at_cursor(&marked).unwrap();
             assert_eq!(labels, ["environment", "extra"], "{header}");
@@ -1504,9 +1504,9 @@ mod tests {
     #[test]
     fn completion_only_suggests_task_params_in_run_interpolation() {
         let src = concat!(
-            "var environment: str = \"global\";\n",
-            "var region: str = \"west\";\n",
-            "task Deploy(environment: str) { run bash { echo ${environment}; }; };\n",
+            "var environment: string = \"global\";\n",
+            "var region: string = \"west\";\n",
+            "task Deploy(environment: string) { run bash { echo ${environment}; }; };\n",
         );
         let offset = src.rfind("environment}").expect("interpolation") + 2;
         let tokens = Lexer::new(src).tokenize().expect("lex");
@@ -1521,9 +1521,9 @@ mod tests {
 
     #[test]
     fn completion_recovers_task_params_immediately_after_interpolation_start() {
-        let valid = "task Deploy(environment: str, *extra: str) { run { echo ok; }; };\n";
+        let valid = "task Deploy(environment: string, *extra: string) { run { echo ok; }; };\n";
         let symbols = resolve_src(valid);
-        let src = "task Deploy(environment: str, *extra: str) { run { echo ${";
+        let src = "task Deploy(environment: string, *extra: string) { run { echo ${";
         // A native body's `${` takes any Spar expression, so the task's
         // parameters are offered by the general expression completion (see
         // `run_interpolation_params`) rather than exclusively here.
@@ -1540,7 +1540,7 @@ mod tests {
 
     #[test]
     fn completion_after_dot_suggests_fields_of_named_type() {
-        let symbols = resolve_src("struct Human { name: str; age: int; }; var person: Human = Human(name: \"Ada\", age: 36);");
+        let symbols = resolve_src("struct Human { name: string; age: int; }; var person: Human = Human(name: \"Ada\", age: 36);");
         let items = member_completion_items("person.", "person.".len(), &symbols)
             .expect("member completion context");
 
@@ -1558,7 +1558,7 @@ mod tests {
 
     #[test]
     fn completion_after_dot_on_a_declaration_does_not_offer_instance_fields() {
-        let symbols = resolve_src("struct Environment { terminal: str; launcher: str; };");
+        let symbols = resolve_src("struct Environment { terminal: string; launcher: string; };");
         let items = member_completion_items("Environment.", "Environment.".len(), &symbols).unwrap();
         assert!(items.is_empty());
     }
@@ -1588,8 +1588,8 @@ mod tests {
     fn completion_after_dot_suggests_function_group_members() {
         let symbols = resolve_src(concat!(
             "functionGroup Convert {\n",
-            "    function toText(value: int) -> str { return str(value: value); }\n",
-            "    function toBool(value: str) -> bool { return bool(value: value); }\n",
+            "    function toText(value: int) -> string { return string(value: value); }\n",
+            "    function toBool(value: string) -> bool { return bool(value: value); }\n",
             "};\n",
         ));
         let items = member_completion_items("Convert.", "Convert.".len(), &symbols)
@@ -1668,14 +1668,14 @@ mod tests {
     fn hover_on_task_name_shows_signature_and_description() {
         let src = concat!(
             "task Build { run { cargo build; }; };\n",
-            "task Deploy(environment: str = \"staging\", *extra: str) {\n",
+            "task Deploy(environment: string = \"staging\", *extra: string) {\n",
             "    description: \"Deploy to an environment\";\n",
             "    dependsOn: [Build];\n",
             "    run { ./deploy.sh ${environment} ${extra}; };\n",
             "};\n",
         );
         let hover = task_hover(src, "Deploy", 0);
-        assert!(hover.contains("task Deploy(environment: str = \"staging\", *extra: str)"));
+        assert!(hover.contains("task Deploy(environment: string = \"staging\", *extra: string)"));
         assert!(hover.contains("Deploy to an environment"));
         assert!(hover.contains("Depends on: `Build`"));
     }
@@ -1683,20 +1683,20 @@ mod tests {
     #[test]
     fn hover_on_task_param_declaration_shows_default_and_variadic_marker() {
         let src = concat!(
-            "task Deploy(environment: str = \"staging\", *extra: str) {\n",
+            "task Deploy(environment: string = \"staging\", *extra: string) {\n",
             "    run { ./deploy.sh ${environment} ${extra}; };\n",
             "};\n",
         );
         let environment = task_hover(src, "environment", 0);
-        assert!(environment.contains("environment: str = \"staging\""));
+        assert!(environment.contains("environment: string = \"staging\""));
         let extra = task_hover(src, "extra", 0);
-        assert!(extra.contains("*extra: str"));
+        assert!(extra.contains("*extra: string"));
     }
 
     #[test]
     fn hover_on_task_param_interpolation_matches_declaration_hover() {
         let src = concat!(
-            "task Deploy(environment: str = \"staging\") {\n",
+            "task Deploy(environment: string = \"staging\") {\n",
             "    run { ./deploy.sh ${environment}; };\n",
             "};\n",
         );
@@ -1816,7 +1816,7 @@ mod tests {
     fn format_hover_struct_includes_doc_comment() {
         let src = concat!(
             "/// A bible verser struct\n",
-            "struct BibleVerses { text: str; };\n",
+            "struct BibleVerses { text: string; };\n",
         );
         let symbols = resolve_src(src);
         let path = vec!["BibleVerses".to_string()];
@@ -1830,7 +1830,7 @@ mod tests {
     fn format_hover_struct_omits_doc_comment_when_source_unknown() {
         let src = concat!(
             "/// A bible verser struct\n",
-            "struct BibleVerses { text: str; };\n",
+            "struct BibleVerses { text: string; };\n",
         );
         let symbols = resolve_src(src);
         let path = vec!["BibleVerses".to_string()];
@@ -1921,7 +1921,7 @@ mod tests {
             "export var unrelated: int = 0;\nfunction make() -> int { return 1; };\n",
         )
         .unwrap();
-        let main_src = "import { make } from \"./base\";\nvar value: int = make();\n";
+        let main_src = "use mod base::{ make };\nvar value: int = make();\n";
         let main_path = dir.join("main.spar");
         std::fs::write(&main_path, main_src).unwrap();
         let main_uri = Url::from_file_path(&main_path).unwrap();
@@ -1952,7 +1952,7 @@ mod tests {
         .unwrap();
 
         // `other.spar` imports `make` specifically — should be searched.
-        let other_src = "import { make } from \"base.spar\";\nvar a: int = make();\n";
+        let other_src = "use mod base::{ make };\nvar a: int = make();\n";
         let other_path = dir.join("other.spar");
         std::fs::write(&other_path, other_src).unwrap();
 
@@ -1962,7 +1962,7 @@ mod tests {
         // `make`, so its local `make` must NOT be reported as a reference
         // to base.spar's `make`.
         let unrelated_src = concat!(
-            "import { helper } from \"base.spar\";\n",
+            "use mod base::{ helper };\n",
             "function make() -> int { return 99; };\n",
             "var b: int = make();\n",
         );
@@ -2051,14 +2051,14 @@ mod tests {
     #[test]
     fn type_error_with_hint_maps_range_correctly() {
         let err = SparError::TypeError {
-            message: "expected int, got str".to_string(),
-            hint: Some("consider using str()".to_string()),
+            message: "expected int, got string".to_string(),
+            hint: Some("consider using string()".to_string()),
             span: span(5, 10, 60, 65),
         };
         let diag = spar_error_to_diagnostic(&err);
         assert_eq!(diag.range.start.line, 4);
         assert_eq!(diag.range.start.character, 9);
-        assert!(diag.message.contains("consider using str()"));
+        assert!(diag.message.contains("consider using string()"));
     }
 
     #[test]
@@ -2326,7 +2326,7 @@ mod tests {
     fn format_type_handles_all_kltype_variants() {
         assert_eq!(format_spar_type(&SparType::Int), "int");
         assert_eq!(format_spar_type(&SparType::Float), "float");
-        assert_eq!(format_spar_type(&SparType::Str), "str");
+        assert_eq!(format_spar_type(&SparType::Str), "string");
         assert_eq!(format_spar_type(&SparType::Bool), "bool");
         assert_eq!(format_spar_type(&SparType::InlineRecord), "Record");
         assert_eq!(format_spar_type(&SparType::Shell), "ShellPlan");
@@ -2338,7 +2338,7 @@ mod tests {
             format_spar_type(&SparType::List(Box::new(SparType::List(Box::new(
                 SparType::Str
             ))))),
-            "List<List<str>>"
+            "List<List<string>>"
         );
     }
 
@@ -2526,7 +2526,7 @@ mod tests {
     #[test]
     fn lsp_formatter_uses_readable_config_layout() {
         let source = concat!(
-            "import { greet, build, showFile, rsBinInstall, zipOccLang } from \"functions.spar\";\n",
+            "use mod functions::{greet, build, showFile, rsBinInstall, zipOccLang};\n",
             "struct Config {\n",
             "    aliases: List<Record> = [{ name: \"gs\"; command: [\"git\", \"status\"]; }];\n",
             "    prompt: Record = { enabled: true; path: { enabled: true; parentLength: 64; maxLastLength: 96; maxWidth: 512; }; git: { enabled: true; showBranch: true; showStaged: true; }; };\n",
@@ -2535,7 +2535,7 @@ mod tests {
 
         let formatted = format_document_source(source).expect("safe LSP formatting");
 
-        assert!(formatted.contains("import {\n    greet,"), "{formatted}");
+        assert!(formatted.contains("use mod functions::{\n    greet,"), "{formatted}");
         assert!(
             formatted.contains("aliases: List<Record> = [\n        {\n"),
             "{formatted}"
@@ -2668,7 +2668,7 @@ mod tests {
     #[test]
     fn semantic_tokens_task_fields_and_interpolations_are_classified() {
         let src = concat!(
-            "task Deploy(environment: str) {\n",
+            "task Deploy(environment: string) {\n",
             "    description: \"Deploy\";\n",
             "    dependsOn: [];\n",
             "    env: { TARGET: \"prod\"; };\n",
@@ -2735,7 +2735,7 @@ mod tests {
     #[test]
     fn semantic_tokens_native_run_body_classifies_params_and_command_words() {
         let src = concat!(
-            "task Deploy(environment: str) {\n",
+            "task Deploy(environment: string) {\n",
             "    run { echo ${environment}; };\n",
             "};\n",
         );
@@ -2771,7 +2771,7 @@ mod tests {
 
     #[test]
     fn semantic_tokens_struct_name_classified_as_struct() {
-        let src = "struct Server { host: str = \"x\"; };";
+        let src = "struct Server { host: string = \"x\"; };";
         let tokens = decode_semantic_tokens(src);
         let tok = find_tok(&tokens, "Server", src).expect("Server not found");
         assert_eq!(tok.token_type, TT_TYPE);
@@ -2779,7 +2779,7 @@ mod tests {
 
     #[test]
     fn semantic_tokens_struct_field_classified_as_property() {
-        let src = "struct Server { host: str = \"x\"; };";
+        let src = "struct Server { host: string = \"x\"; };";
         let tokens = decode_semantic_tokens(src);
         let tok = find_tok(&tokens, "host", src).expect("host not found");
         assert_eq!(tok.token_type, TT_PROPERTY);
@@ -2810,7 +2810,7 @@ mod tests {
 
     #[test]
     fn semantic_tokens_type_decl_name_classified_as_type() {
-        let src = "struct PostgresType{ image: str; };";
+        let src = "struct PostgresType{ image: string; };";
         let tokens = decode_semantic_tokens(src);
         let tok = find_tok(&tokens, "PostgresType", src).expect("PostgresType not found");
         assert_eq!(tok.token_type, TT_TYPE);
@@ -2843,7 +2843,7 @@ mod tests {
 
     #[test]
     fn semantic_tokens_struct_type_binding_classified_as_type() {
-        let src = "struct Human { name: str; };\nstruct Man { name: str = \"John\"; };";
+        let src = "struct Human { name: string; };\nstruct Man { name: string = \"John\"; };";
         let tokens = decode_semantic_tokens(src);
         let tok = find_tok(&tokens, "Human", src).filter(|t| t.token_type == TT_TYPE);
         assert!(
@@ -2855,7 +2855,7 @@ mod tests {
     #[test]
     fn semantic_tokens_named_var_and_struct_field_types_classified_as_type() {
         let src = concat!(
-            "struct HyprlandEnvironmentType{ name: str; };\n",
+            "struct HyprlandEnvironmentType{ name: string; };\n",
             "var environment: HyprlandEnvironmentType;\n",
             "struct Config { environment: HyprlandEnvironmentType; };\n",
         );
@@ -2924,10 +2924,10 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         fs::write(
             dir.join("shared.spar"),
-            "export struct PostgresType{ image: str; };\nexport struct Colors { red: str = \"#f00\"; };\n",
+            "export struct PostgresType{ image: string; };\nexport struct Colors { red: string = \"#f00\"; };\n",
         )
         .unwrap();
-        let src = "import { PostgresType, Colors } from \"shared.spar\";\n";
+        let src = "use mod shared::{ PostgresType, Colors };\n";
         let tokens = spar::lexer::Lexer::new(src).tokenize().unwrap();
         let mut program = spar::parser::Parser::new(tokens).parse().unwrap();
         let mut loader = spar::loader::ImportLoader::new(&dir);
@@ -2960,7 +2960,7 @@ mod tests {
         fs::write(
             dir.join("other.spar"),
             concat!(
-                "export struct ImportedType{ value: str; };\n",
+                "export struct ImportedType{ value: string; };\n",
                 "export enum ImportedEnum { First };\n",
                 "functionGroup ImportedGroup {\n",
                 "    function make() -> int { return 1; }\n",
@@ -2968,10 +2968,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let src = concat!(
-            "import { ImportedType, ImportedEnum, ImportedGroup } ",
-            "from \"other.spar\";\n",
-        );
+        let src = "use mod other::{ ImportedType, ImportedEnum, ImportedGroup };\n";
         let state = SparLanguageServer::analyze(src, &dir);
         assert!(
             state.errors.is_empty(),
@@ -3112,7 +3109,7 @@ mod tests {
 
     #[test]
     fn command_identifier_is_not_a_keyword() {
-        let src = "struct Tool { command: str = \"x\"; };\nfunction command(name: str) -> str { return name; };\nvar out: str = command(name: \"x\");\n";
+        let src = "struct Tool { command: string = \"x\"; };\nfunction command(name: string) -> string { return name; };\nvar out: string = command(name: \"x\");\n";
         let tokens = decode_semantic_tokens(src);
         for token in tokens.iter().filter(|t| {
             let line = src.lines().nth(t.line as usize).unwrap_or("");
@@ -3140,7 +3137,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let imported_path = dir.join("base.spar");
         std::fs::write(&imported_path, "function make() -> int { return 1; };\n").unwrap();
-        let src = "import \"./base\";\nvar value: int = base::make();\n";
+        let src = "use mod base;\nvar value: int = base::make();\n";
         let uri = Url::from_file_path(dir.join("main.spar")).unwrap();
         let state = SparLanguageServer::analyze(src, &dir);
         let location = definition_at(&uri, &state, Position::new(1, 24)).expect("definition");
@@ -3179,7 +3176,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let base_path = dir.join("base.spar");
         std::fs::write(&base_path, "function make() -> int { return 1; };\n").unwrap();
-        let main_src = "import \"base.spar\";\nvar value: int = base::make();\n";
+        let main_src = "use mod base;\nvar value: int = base::make();\n";
         let main_path = dir.join("main.spar");
         std::fs::write(&main_path, main_src).unwrap();
         let main_uri = Url::from_file_path(&main_path).unwrap();
@@ -3230,14 +3227,26 @@ mod tests {
     }
 
     #[test]
+    fn references_include_task_dependency_argument_expressions() {
+        let source = "task Child(value: string) { run { echo child; }; };\n\
+                      task Root(value: string) { dependsOn: [Child(value: value)]; run { echo root; }; };";
+        let tokens = Lexer::new(source).tokenize().expect("lex");
+        let program = Parser::new(tokens).parse().expect("parse");
+        let mut references = Vec::new();
+        collect_program_refs(&program, RefTarget::Bare("value"), &mut references);
+        assert_eq!(references.len(), 1);
+        assert_eq!(&source[references[0].start..references[0].end], "value");
+    }
+
+    #[test]
     fn semantic_tokens_classify_attribute_and_schema_keyword() {
-        let src = "#[emit]\nstruct A { x: int = 1; };\n";
+        let src = "#![LoadEnv]\nstruct A { x: int = 1; };\n";
         let tokens = decode_semantic_tokens(src);
         assert_eq!(
-            find_tok(&tokens, "emit", src).unwrap().token_type,
+            find_tok(&tokens, "LoadEnv", src).unwrap().token_type,
             TT_DECLARATION_KEYWORD
         );
-        let schema_src = "schema Server { host: str; };\n";
+        let schema_src = "schema Server { host: string; };\n";
         let schema_tokens = decode_semantic_tokens(schema_src);
         assert_eq!(
             find_tok(&schema_tokens, "schema", schema_src)
@@ -3249,7 +3258,7 @@ mod tests {
 
     #[test]
     fn semantic_tokens_schema_struct_name_classified_as_type() {
-        let src = "schema Container { x: Option<str>; };\n";
+        let src = "schema Container { x: Option<string>; };\n";
         let tokens = decode_semantic_tokens(src);
         let tok = find_tok(&tokens, "Container", src).expect("Container not found");
         assert_eq!(tok.token_type, TT_TYPE);
@@ -3283,7 +3292,7 @@ mod tests {
         )
         .unwrap();
         let main_path = dir.path().join("main.spar");
-        let source = "import { publicFn } from \"net.spar\";\n";
+        let source = "use mod net::{ publicFn };\n";
         let state = SparLanguageServer::analyze_path(source, &main_path);
         assert!(state.diagnostics().is_empty(), "{:?}", state.diagnostics());
         let symbols = state.effective_symbols().expect("symbols");
@@ -3327,23 +3336,23 @@ mod tests {
 
     #[test]
     fn resolve_field_type_display_resolves_top_level_inferred_field() {
-        let src = "struct Man { name: str = \"John\"; age: int = 29; };";
+        let src = "struct Man { name: string = \"John\"; age: int = 29; };";
         let symbols = resolve_src(src);
         let path = vec!["Man".to_string()];
-        assert_eq!(resolve_field_type_display(&symbols, &path, "name"), "str");
+        assert_eq!(resolve_field_type_display(&symbols, &path, "name"), "string");
         assert_eq!(resolve_field_type_display(&symbols, &path, "age"), "int");
     }
 
     #[test]
     fn resolve_field_type_display_resolves_nested_inferred_field() {
-        let src = "struct EnvironmentType { nodeEnv: str; port: str; }; struct Api { environment: EnvironmentType = EnvironmentType(nodeEnv: \"production\", port: \"3000\"); };";
+        let src = "struct EnvironmentType { nodeEnv: string; port: string; }; struct Api { environment: EnvironmentType = EnvironmentType(nodeEnv: \"production\", port: \"3000\"); };";
         let symbols = resolve_src(src);
         let path = vec!["Api".to_string(), "environment".to_string()];
         assert_eq!(
             resolve_field_type_display(&symbols, &path, "nodeEnv"),
-            "str"
+            "string"
         );
-        assert_eq!(resolve_field_type_display(&symbols, &path, "port"), "str");
+        assert_eq!(resolve_field_type_display(&symbols, &path, "port"), "string");
     }
 
     #[test]
@@ -3413,17 +3422,17 @@ mod tests {
         // removed — construct directly via `Name(field: value)` instead.
         let src = r#"
 struct AliasConfig {
-    name: str;
-    command: List<str>;
+    name: string;
+    command: List<string>;
 };
 struct Tool {
-    command: str;
-    exec: str;
-    shell: str;
+    command: string;
+    exec: string;
+    shell: string;
 };
-var command: str = "run";
-var exec: str = command;
-var shell: str = exec;
+var command: string = "run";
+var exec: string = command;
+var shell: string = exec;
 var alias: AliasConfig = AliasConfig(name: "ll", command: ["eza", "--icons"]);
 var tool: Tool = Tool(command: command, exec: exec, shell: shell);
 "#;
@@ -3438,13 +3447,13 @@ var tool: Tool = Tool(command: command, exec: exec, shell: shell);
     #[test]
     fn analyzes_native_shell_with_nested_loops_if_and_command_substitution() {
         let src = r#"function main() -> __shell {
-    var files: List<str> = ["one", "two"];
+    var files: List<string> = ["one", "two"];
     return __shell {
         var mut count: int = 0;
         for outer in files {
             for file in files {
                 if file == "one" {
-                    var label: str = $(printf "%s" "${file}");
+                    var label: string = $(printf "%s" "${file}");
                     echo "${outer}:${label}";
                     count += 1;
                 } else {
@@ -3474,9 +3483,9 @@ var tool: Tool = Tool(command: command, exec: exec, shell: shell);
         let temp = tempfile::tempdir().unwrap();
         let src = temp.path().join("src");
         std::fs::create_dir_all(&src).unwrap();
-        std::fs::write(temp.path().join("spar.package.spar"), "struct Package {};").unwrap();
+        std::fs::write(temp.path().join("SparManifest.spar"), "var sparConfig: Record = { name: \"app\"; version: \"1.0.0\"; kind: \"application\"; };").unwrap();
         spar::package::Lockfile::default()
-            .write_atomically(&temp.path().join("spar.package.lock.spar"))
+            .write_atomically(&temp.path().join("SparLock.spar"))
             .unwrap();
         let options = SparLanguageServer::compile_options(&src);
         assert!(options.locator.is_some());
@@ -3485,12 +3494,12 @@ var tool: Tool = Tool(command: command, exec: exec, shell: shell);
     #[test]
     fn lsp_analysis_preloads_manifest_schema_from_document_path() {
         let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("spar.package.spar");
+        let path = temp.path().join("SparManifest.spar");
         let state = SparLanguageServer::analyze_path(
             concat!(
-                "struct Package {\n",
-                "    version: str = \"1.0.0\";\n",
-                "    kind: str = \"application\";\n",
+                "var sparConfig: Record = {\n",
+                "    version: \"1.0.0\";\n",
+                "    kind: \"application\";\n",
                 "};\n",
             ),
             &path,
@@ -3514,9 +3523,9 @@ var tool: Tool = Tool(command: command, exec: exec, shell: shell);
         let root = temp.path();
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::create_dir_all(root.join("native")).unwrap();
-        std::fs::write(root.join("spar.package.spar"), concat!(
-            "struct Package { name: str = \"probe\"; version: str = \"0.1.0\"; kind: str = \"library\"; };\n",
-            "struct Native { module: str = \"nativeProbe\"; abi: str = \"spar-native-1\"; interface: str = \"native/interface.json\"; };\n",
+        std::fs::write(root.join("SparManifest.spar"), concat!(
+            "var sparConfig: Record = { name: \"probe\"; version: \"0.1.0\"; kind: \"library\";\n",
+            "native: { module: \"nativeProbe\"; abi: \"spar-native-1\"; interface: \"native/interface.json\"; }; };\n",
         )).unwrap();
         std::fs::write(root.join("native/interface.json"), r#"{
             "format_version": 1,
@@ -3524,7 +3533,7 @@ var tool: Tool = Tool(command: command, exec: exec, shell: shell);
             "types": ["ProbeHandle"],
             "functions": [{"name":"open","params":[],"ret":"ProbeHandle"}]
         }"#).unwrap();
-        let source = "import nativeProbe;\nfn open() -> ProbeHandle { return nativeProbe.open(); };\n";
+        let source = "use mod nativeProbe;\nfn open() -> ProbeHandle { return nativeProbe.open(); };\n";
         let state = SparLanguageServer::analyze_path(source, &root.join("src/lib.spar"));
         assert!(state.errors.is_empty(), "{:?}", state.errors);
         let symbols = state.symbols.as_ref().expect("native symbols");
@@ -3540,8 +3549,8 @@ var tool: Tool = Tool(command: command, exec: exec, shell: shell);
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         std::fs::create_dir_all(root.join("src")).unwrap();
-        std::fs::write(root.join("spar.package.spar"),
-            "struct Package { name: str = \"probe\"; version: str = \"0.1.0\"; kind: str = \"library\"; };\nstruct Native { module: str = \"nativeProbe\"; abi: str = \"spar-native-1\"; interface: str = \"native/missing.json\"; };\n").unwrap();
+        std::fs::write(root.join("SparManifest.spar"),
+            "var sparConfig: Record = { name: \"probe\"; version: \"0.1.0\"; kind: \"library\"; native: { module: \"nativeProbe\"; abi: \"spar-native-1\"; interface: \"native/missing.json\"; }; };\n").unwrap();
         let state = SparLanguageServer::analyze_path("fn main() -> int { return 0; };", &root.join("src/lib.spar"));
         assert!(state.errors.iter().any(|e| e.to_string().contains("native interface")), "{:?}", state.errors);
     }
@@ -3553,16 +3562,16 @@ var tool: Tool = Tool(command: command, exec: exec, shell: shell);
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::create_dir_all(root.join("tcp/src")).unwrap();
         std::fs::create_dir_all(root.join("tcp/native")).unwrap();
-        std::fs::write(root.join("spar.package.spar"),
-            "struct Package { name: str = \"app\"; version: str = \"0.1.0\"; kind: str = \"application\"; };\nstruct Dependencies { tcp: str = \"path:tcp\"; };\n").unwrap();
-        std::fs::write(root.join("tcp/spar.package.spar"),
-            "struct Package { name: str = \"tcp\"; version: str = \"0.1.0\"; kind: str = \"library\"; };\nstruct Native { module: str = \"nativeProbe\"; abi: str = \"spar-native-1\"; interface: str = \"native/interface.json\"; };\n").unwrap();
+        std::fs::write(root.join("SparManifest.spar"),
+            "var sparConfig: Record = { name: \"app\"; version: \"0.1.0\"; kind: \"application\"; dependencies: { tcp: \"path:tcp\"; }; };\n").unwrap();
+        std::fs::write(root.join("tcp/SparManifest.spar"),
+            "var sparConfig: Record = { name: \"tcp\"; version: \"0.1.0\"; kind: \"library\"; native: { module: \"nativeProbe\"; abi: \"spar-native-1\"; interface: \"native/interface.json\"; }; };\n").unwrap();
         std::fs::write(root.join("tcp/native/interface.json"), r#"{
             "format_version":1,"module":"nativeProbe","types":["ProbeHandle"],
             "functions":[{"name":"open","params":[],"ret":"ProbeHandle"}]
         }"#).unwrap();
         std::fs::write(root.join("tcp/src/lib.spar"),
-            "import nativeProbe;\nfn open() -> ProbeHandle { return nativeProbe.open(); };\n").unwrap();
+            "use mod nativeProbe;\nfn open() -> ProbeHandle { return nativeProbe.open(); };\n").unwrap();
         let mut lock = spar::package::Lockfile::default();
         lock.root.insert("tcp".into(), "tcp@0.1.0".into());
         lock.packages.insert("tcp@0.1.0".into(), spar::package::LockedPackage {
@@ -3570,17 +3579,17 @@ var tool: Tool = Tool(command: command, exec: exec, shell: shell);
             source: spar::package::LockedSource::Path { path: root.join("tcp").to_string_lossy().into_owned() },
             integrity: None, entry: "src/lib.spar".into(), dependencies: Default::default(),
         });
-        lock.write_atomically(&root.join("spar.package.lock.spar")).unwrap();
-        let source = "import pkg { open } from \"tcp\";\nfn main() -> ProbeHandle { return open(); };\n";
+        lock.write_atomically(&root.join("SparLock.spar")).unwrap();
+        let source = "use pkg tcp::{ open };\nfn main() -> ProbeHandle { return open(); };\n";
         let state = SparLanguageServer::analyze_path(source, &root.join("src/main.spar"));
         assert!(state.errors.is_empty(), "{:?}", state.errors);
     }
 
     #[test]
     fn native_manifest_completion_uses_camel_case_targets() {
-        let source = "struct Native {\n    \n};\n";
+        let source = "var sparConfig: Record = {\n    native: {\n        \n    };\n};\n";
         let items = package_metadata_completion_items(
-            std::path::Path::new("spar.package.spar"), source, source.find("    ").unwrap() + 4,
+            std::path::Path::new("SparManifest.spar"), source, source.find("        \n").unwrap() + 8,
         ).unwrap();
         assert!(items.iter().any(|item| item.label == "linuxX8664Gnu"));
         assert!(items.iter().any(|item| item.label == "interface"));
@@ -3590,46 +3599,46 @@ var tool: Tool = Tool(command: command, exec: exec, shell: shell);
     #[test]
     fn manifest_runtime_errors_are_diagnostics() {
         let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("spar.package.spar");
-        let base = "struct Package {\n    name: str = \"a\";\n    version: str = \"1.0.0\";\n    kind: str = \"application\";\n};\n";
+        let path = temp.path().join("SparManifest.spar");
+        let base = "var sparConfig: Record = {\n    name: \"a\";\n    version: \"1.0.0\";\n    kind: \"application\";\n";
         let errors = |runtime: &str| {
-            SparLanguageServer::analyze_path(&format!("{base}struct Runtime {{\n{runtime}}};\n"), &path)
+            SparLanguageServer::analyze_path(&format!("{base}    runtime: {{\n{runtime}    }};\n}};\n"), &path)
                 .errors
                 .iter()
                 .map(ToString::to_string)
                 .collect::<Vec<_>>()
                 .join("\n")
         };
-        assert!(errors("    turbo: bool = true;\n").contains("unknown runtime setting 'turbo'"));
-        assert!(errors("    jit: str = \"no\";\n").contains("must be typed `bool`"));
-        assert!(errors("    asyncWorkers: int = 0;\n").contains("positive integer"));
-        let ok = errors("    jit: bool = false;\n    asyncWorkers: int = 4;\n");
+        assert!(errors("        turbo: true;\n").contains("unknown runtime setting 'turbo'"));
+        assert!(errors("        jit: \"no\";\n").contains("expects true/false"));
+        assert!(errors("        asyncWorkers: 0;\n").contains("positive integer"));
+        let ok = errors("        jit: false;\n        asyncWorkers: 4;\n");
         assert!(!ok.contains("Runtime"), "{ok}");
     }
 
     #[test]
     fn manifest_runtime_completion_hover_and_values() {
-        let path = std::path::Path::new("spar.package.spar");
-        let source = "struct Runtime {\n    \n};\n";
-        let fields = package_metadata_completion_items(path, source, source.find("    ").unwrap() + 4)
+        let path = std::path::Path::new("SparManifest.spar");
+        let source = "var sparConfig: Record = {\n    runtime: {\n        \n    };\n};\n";
+        let fields = package_metadata_completion_items(path, source, source.find("        \n").unwrap() + 8)
             .expect("runtime key completion");
         for label in ["vm", "bytecode", "jit", "native", "nativeDebug", "asyncWorkers", "nativeModules"] {
             assert!(fields.iter().any(|i| i.label == label), "missing {label}");
         }
-        let source = "struct Runtime {\n    jit: bool = ;\n    asyncWorkers: int = 2;\n};\n";
-        let offset = source.find("= ;").unwrap() + 2;
+        let source = "var sparConfig: Record = {\n    runtime: {\n        jit: ;\n    };\n};\n";
+        let offset = source.find("jit: ;").unwrap() + "jit: ".len();
         let values = package_metadata_completion_items(path, source, offset).expect("bool values");
         assert_eq!(
             values.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(),
             ["true", "false"]
         );
         // already-set keys are not offered again
-        let source = "struct Runtime {\n    jit: bool = false;\n    \n};\n";
+        let source = "var sparConfig: Record = {\n    runtime: {\n        jit: false;\n        \n    };\n};\n";
         let offset = source.rfind("    ").unwrap() + 4;
         let fields = package_metadata_completion_items(path, source, offset).unwrap();
         assert!(!fields.iter().any(|i| i.label == "jit"));
         // hover on the key documents it and names the env var
-        let source = "struct Runtime {\n    asyncWorkers: int = 2;\n};\n";
+        let source = "var sparConfig: Record = {\n    runtime: {\n        asyncWorkers: 2;\n    };\n};\n";
         let offset = source.find("asyncWorkers").unwrap() + 3;
         let text = runtime_key_hover_at(path, source, offset).expect("hover");
         assert!(text.contains("SPAR_ASYNC_WORKERS") && text.contains("--runtime asyncWorkers="), "{text}");
@@ -3640,8 +3649,8 @@ var tool: Tool = Tool(command: command, exec: exec, shell: shell);
 
     #[test]
     fn manifest_completion_offers_fields_and_kind_values() {
-        let path = std::path::Path::new("spar.package.spar");
-        let source = "struct Package {\n    \n};\n";
+        let path = std::path::Path::new("SparManifest.spar");
+        let source = "var sparConfig: Record = {\n    \n};\n";
         let fields =
             package_metadata_completion_items(path, source, source.find("    ").unwrap() + 4)
                 .expect("package field completion");
@@ -3652,7 +3661,7 @@ var tool: Tool = Tool(command: command, exec: exec, shell: shell);
             );
         }
 
-        let source = "struct Package {\n    kind: \"\";\n};\n";
+        let source = "var sparConfig: Record = {\n    kind: \"\";\n};\n";
         let offset = source.find("\"\"").unwrap() + 1;
         let values = package_metadata_completion_items(path, source, offset)
             .expect("package kind completion");
@@ -3666,8 +3675,22 @@ var tool: Tool = Tool(command: command, exec: exec, shell: shell);
     }
 
     #[test]
+    fn record_manifest_completion_uses_compiler_schema_and_env_options() {
+        let path = std::path::Path::new("SparManifest.spar");
+        let source = "var sparConfig: Record = {\n    \n};\n";
+        let fields = package_metadata_completion_items(path, source, source.find("    ").unwrap() + 4).unwrap();
+        for field in spar::package::metadata::MANIFEST_FIELDS {
+            assert!(fields.iter().any(|item| item.label == field.name), "{}", field.name);
+        }
+        let source = "var sparConfig: Record = {\n    env: { PORT: getEnvOr(\n    };\n};\n";
+        let options = package_metadata_completion_items(path, source, source.find("getEnvOr(").unwrap() + "getEnvOr(".len()).unwrap();
+        assert!(options.iter().any(|item| item.label == "key"));
+        assert!(options.iter().any(|item| item.label == "fallback"));
+    }
+
+    #[test]
     fn semantic_tokens_classify_pkg_as_a_keyword() {
-        let src = "import pkg { println } from \"std\";\n";
+        let src = "use pkg std::{ println };\n";
         let tokens = decode_semantic_tokens(src);
         assert_eq!(
             find_tok(&tokens, "pkg", src).unwrap().token_type,
@@ -3681,15 +3704,38 @@ var tool: Tool = Tool(command: command, exec: exec, shell: shell);
         let helper = temp.path().join("helper.spar");
         std::fs::write(&helper, "function answer() -> int { return 42; };\n").unwrap();
         let source =
-            "import { answer } from \"./helper\";\nfunction main() -> int { return answer(); };\n";
+            "use mod helper::{ answer };\nfunction main() -> int { return answer(); };\n";
         let main = temp.path().join("main.spar");
         let uri = Url::from_file_path(&main).unwrap();
         let state = SparLanguageServer::analyze_path(source, &main);
         assert!(state.diagnostics().is_empty(), "{:?}", state.diagnostics());
-        assert_eq!(state.spliced_import_paths.get("./helper"), Some(&helper));
+        assert_eq!(state.spliced_import_paths.get("helper"), Some(&helper));
         let location =
             definition_at(&uri, &state, word_pos(source, "answer", 1)).expect("definition");
         assert_eq!(location.uri, Url::from_file_path(&helper).unwrap());
+    }
+
+    #[test]
+    fn lsp_uses_compiler_roots_for_nested_local_modules() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::create_dir_all(root.join("src/controllers")).unwrap();
+        std::fs::create_dir_all(root.join("shared")).unwrap();
+        std::fs::write(root.join("SparManifest.spar"),
+            "var sparConfig: Record = { name: \"app\"; version: \"1.0.0\"; kind: \"application\"; };"
+        ).unwrap();
+        std::fs::write(root.join("src/controllers/db.spar"), "function value() -> int { return 1; };").unwrap();
+        std::fs::write(root.join("shared/config.spar"), "function value() -> int { return 2; };").unwrap();
+        let main = root.join("src/main.spar");
+        let source = "use mod controllers::db; use mod app::shared::config; function main() -> int { return db::value() + config::value(); };";
+        let state = SparLanguageServer::analyze_path(source, &main);
+        assert!(state.diagnostics().is_empty(), "{:?}", state.diagnostics());
+        assert_eq!(state.import_paths.get("db"), Some(&root.join("src/controllers/db.spar")));
+        assert_eq!(state.import_paths.get("config"), Some(&root.join("shared/config.spar")));
+        let local = import_path_completion_items(&root.join("src"), "controllers::d", false);
+        assert!(local.iter().any(|item| item.label.contains("controllers::db")));
+        let app = import_path_completion_items(&root.join("src"), "app::shared::c", false);
+        assert!(app.iter().any(|item| item.label.contains("app::shared::config")));
     }
 
     #[test]
@@ -3697,8 +3743,8 @@ var tool: Tool = Tool(command: command, exec: exec, shell: shell);
         let temp = tempfile::tempdir().unwrap();
         let main = temp.path().join("main.spar");
         let source = concat!(
-            "import pkg { readText } from \"std/fs\";\n",
-            "function main() -> int { var value: str = readText(path: \"missing\"); return len(value: value); };\n",
+            "use pkg std::fs::{ readText };\n",
+            "function main() -> int { var value: string = readText(path: \"missing\"); return len(value: value); };\n",
         );
         let uri = Url::from_file_path(&main).unwrap();
         let state = SparLanguageServer::analyze_path(source, &main);
@@ -3737,21 +3783,21 @@ var tool: Tool = Tool(command: command, exec: exec, shell: shell);
             root.join(spar::package::PACKAGE_MANIFEST_FILE),
             concat!(
                 "struct Package { name = \"app\"; version = \"0.1.0\"; kind = \"application\"; entry = \"src/main.spar\"; };\n",
-                "struct Dependencies { toolkit: str = \"path:./toolkit\"; };\n",
+                "struct Dependencies { toolkit: string = \"path:./toolkit\"; };\n",
             ),
         )
         .unwrap();
         std::fs::write(
             toolkit_src.join("lib.spar"),
             concat!(
-                "import pkg { red } from \"colors\";\n",
-                "function color() -> str { return red(); };\n",
+                "use pkg colors::{ red };\n",
+                "function color() -> string { return red(); };\n",
             ),
         )
         .unwrap();
         std::fs::write(
             colors_src.join("lib.spar"),
-            "function red() -> str { return \"#f00\"; };\n",
+            "function red() -> string { return \"#f00\"; };\n",
         )
         .unwrap();
 
@@ -3790,8 +3836,8 @@ var tool: Tool = Tool(command: command, exec: exec, shell: shell);
 
         let main = src.join("main.spar");
         let source = concat!(
-            "import pkg { color } from \"toolkit\";\n",
-            "function main() -> int { var value: str = color(); return len(value: value); };\n",
+            "use pkg toolkit::{ color };\n",
+            "function main() -> int { var value: string = color(); return len(value: value); };\n",
         );
         let uri = Url::from_file_path(&main).unwrap();
         let state = SparLanguageServer::analyze_path(source, &main);
@@ -3813,7 +3859,7 @@ var tool: Tool = Tool(command: command, exec: exec, shell: shell);
         let temp = tempfile::tempdir().unwrap();
         let main = temp.path().join("main.spar");
         let source = concat!(
-            "struct App { name: str = \"demo\"; };\n",
+            "struct App { name: string = \"demo\"; };\n",
             "function main() -> int { var app: App = App(); println(value: app.name); return len(value: app.name); };\n",
         );
         let state = SparLanguageServer::analyze_path(source, &main);
@@ -3828,7 +3874,7 @@ var tool: Tool = Tool(command: command, exec: exec, shell: shell);
     fn lsp_namespace_std_import_populates_import_symbols_for_hover_and_completion() {
         let temp = tempfile::tempdir().unwrap();
         let main = temp.path().join("main.spar");
-        let source = "import pkg \"std/fs\" as fs;\nfunction main() -> int { var text: str = fs::readText(path: \"x\"); return 0; };\n";
+        let source = "use pkg std::fs as fs;\nfunction main() -> int { var text: string = fs::readText(path: \"x\"); return 0; };\n";
         let state = SparLanguageServer::analyze_path(source, &main);
         assert!(state.diagnostics().is_empty(), "{:?}", state.diagnostics());
         let symbols = state
@@ -4036,7 +4082,7 @@ impl SparLanguageServer {
         };
         let decoder_offset = lsp_pos_to_byte_offset(&state.source, pos);
         if let Some(value) =
-            attribute_intelligence::attribute_hover_at(&state.source, decoder_offset)
+            attribute_intelligence::attribute_hover_at(&state.source, decoder_offset, state.ast.as_ref())
         {
             return Ok(Some(Hover {
                 contents: HoverContents::Markup(MarkupContent {
@@ -4524,8 +4570,24 @@ impl SparLanguageServer {
         }
 
         let offset = lsp_pos_to_byte_offset(&state.source, pos);
-        if let Some(items) =
-            attribute_intelligence::attribute_completion_items(&state.source, offset)
+        let recovered_attribute_program = if state.ast.is_none() {
+            let options = uri.to_file_path().ok().map_or_else(
+                || Self::compile_options(std::path::Path::new(".")),
+                |path| Self::compile_options_for_path(&path),
+            );
+            attribute_intelligence::program_without_incomplete_attribute(
+                &state.source,
+                offset,
+                options,
+            )
+        } else {
+            None
+        };
+        if let Some(items) = attribute_intelligence::attribute_completion_items(
+            &state.source,
+            offset,
+            state.ast.as_ref().or(recovered_attribute_program.as_ref()),
+        )
         {
             return Ok(Some(CompletionResponse::Array(items)));
         }
@@ -4604,7 +4666,15 @@ impl SparLanguageServer {
             EditorContext::Suppressed => return Ok(None),
             EditorContext::ImportPath { prefix, package } => {
                 let base = base_dir_from_uri(&uri);
-                let items = import_path_completion_items(&base, prefix, *package);
+                let mut items = import_path_completion_items(&base, prefix, *package);
+                let start = byte_offset_to_lsp_position(&state.source, offset.saturating_sub(prefix.len()));
+                let end = byte_offset_to_lsp_position(&state.source, offset);
+                for item in &mut items {
+                    item.text_edit = Some(CompletionTextEdit::Edit(TextEdit {
+                        range: Range { start, end },
+                        new_text: item.insert_text.clone().unwrap_or_else(|| item.label.clone()),
+                    }));
+                }
                 return Ok(Some(CompletionResponse::Array(items)));
             }
             EditorContext::SelectiveImport {
@@ -4612,26 +4682,13 @@ impl SparLanguageServer {
                 package,
                 path,
                 already,
-                close_at,
+                close_at: _,
             } => {
                 let base = base_dir_from_uri(&uri);
                 if let Some(path) = path {
                     if let Some(items) = selective_import_completion_items(
                         &base, path, *package, *type_only, already,
                     ) {
-                        return Ok(Some(CompletionResponse::Array(items)));
-                    }
-                } else {
-                    let items = import_export_discovery_items(
-                        &base,
-                        *package,
-                        *type_only,
-                        already,
-                        &state.source,
-                        offset,
-                        *close_at,
-                    );
-                    if !items.is_empty() {
                         return Ok(Some(CompletionResponse::Array(items)));
                     }
                 }
@@ -4820,6 +4877,24 @@ impl SparLanguageServer {
             return Ok(None);
         };
         let offset = lsp_pos_to_byte_offset(&state.source, pos);
+        let recovered_attribute_program = if state.ast.is_none() {
+            let options = uri.to_file_path().ok().map_or_else(
+                || Self::compile_options(std::path::Path::new(".")),
+                |path| Self::compile_options_for_path(&path),
+            );
+            attribute_intelligence::program_without_incomplete_attribute(
+                &state.source, offset, options,
+            )
+        } else {
+            None
+        };
+        if let Some(help) = attribute_intelligence::attribute_signature_help(
+            &state.source,
+            offset,
+            state.ast.as_ref().or(recovered_attribute_program.as_ref()),
+        ) {
+            return Ok(Some(help));
+        }
         let index = self.workspace_index.lock().await;
         Ok(signature_help_at(
             state,

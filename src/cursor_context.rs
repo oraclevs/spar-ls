@@ -30,37 +30,20 @@ fn import_context(source: &str, offset: usize) -> Option<EditorContext> {
     let stmt = source.get(start..end)?;
     let local = offset.saturating_sub(start).min(stmt.len());
     let prefix = stmt.get(..local)?;
-    let trimmed = stmt.trim_start();
-    if !trimmed.starts_with("import ") && !trimmed.starts_with("import\n") {
+    let trimmed = prefix.trim_start();
+    let rest = trimmed.strip_prefix("use ")?;
+    let (package, path) = if let Some(path) = rest.strip_prefix("pkg ") {
+        (true, path)
+    } else if let Some(path) = rest.strip_prefix("mod ") {
+        (false, path)
+    } else {
         return None;
-    }
-    let package = trimmed.starts_with("import pkg ") || trimmed.starts_with("import pkg\n");
-
-    // If the cursor is in a quoted import path, preserve that string as an
-    // import-path context instead of suppressing ordinary string completion.
-    let mut quote_open = None;
-    let mut escaped = false;
-    for (index, ch) in prefix.char_indices() {
-        if escaped { escaped = false; continue; }
-        if ch == '\\' { escaped = true; continue; }
-        if ch == '"' {
-            quote_open = if quote_open.is_some() { None } else { Some(index) };
-        }
-    }
-    if let Some(open) = quote_open {
-        let before = prefix[..open].trim_end();
-        if before.ends_with("from") || (!before.contains('{') && before.starts_with("import")) {
-            return Some(EditorContext::ImportPath {
-                prefix: prefix[open + 1..].to_string(),
-                package,
-            });
-        }
+    };
+    if !path.contains('{') && path.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b':') {
+        return Some(EditorContext::ImportPath { prefix: path.to_string(), package });
     }
 
-    stmt.find('{')?;
-    // Past the `{` and before any `}` the shared module owns the analysis.
-    // Everywhere else in an import statement (before `{`, after `}`, odd
-    // `import foo {` shapes) there are no identifier completions.
+    // The shared compiler cursor parser owns group names and their module target.
     let Some(cursor) = spar::intel::import_context(source, offset) else {
         return Some(EditorContext::Expression);
     };

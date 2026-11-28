@@ -203,7 +203,7 @@ struct SemanticKinds {
 }
 
 const BUILTIN_FUNCTION_NAMES: &[&str] = &[
-    "env", "int", "float", "str", "bool", "len", "print", "println", "assert",
+    "env", "int", "float", "string", "bool", "len", "print", "println", "assert",
 ];
 
 impl SemanticKinds {
@@ -362,6 +362,12 @@ fn collect_expr_tokens(
 ) {
     use spar::ast::{Expr, StringPart};
     match expr {
+        Expr::Match { scrutinee, arms, .. } => {
+            collect_expr_tokens(scrutinee, source, kinds, out);
+            for arm in arms {
+                collect_expr_tokens(&arm.body, source, kinds, out);
+            }
+        }
         Expr::Call {
             name,
             name_span,
@@ -928,6 +934,9 @@ fn collect_task_tokens(
     }
     for dependency in &task.depends_on {
         out.push(raw_from_span(&dependency.span, TT_TASK, MOD_NONE));
+        for argument in &dependency.args {
+            collect_expr_tokens(&argument.value, source, kinds, out);
+        }
     }
     let mut env_search = find_ident_byte(source, body_start, "env")
         .map(|start| start + "env".len())
@@ -1237,6 +1246,19 @@ fn collect_tokens_with_kinds(
                 out.push(raw_from_span(&sf.source_type_span, TT_TYPE, MOD_NONE));
             }
             TL::Import(decl) => collect_import_item_tokens(decl, resolved, source, out),
+            TL::Trait(decl) => {
+                out.push(raw_from_span(&decl.name_span, TT_TYPE, MOD_DECLARATION));
+                for method in &decl.methods {
+                    out.push(raw_from_span(&method.function.name_span, TT_FUNCTION, MOD_DECLARATION));
+                    for parameter in &method.function.params {
+                        if let Some(token) = find_ident_token(source, parameter.span.start, &parameter.name, TT_PARAMETER, MOD_DECLARATION) {
+                            out.push(token);
+                        }
+                        collect_named_type_token(&parameter.ty, source, parameter.span.start, kinds, out);
+                    }
+                    collect_named_type_token(&method.function.ret, source, method.function.ret_span.start, kinds, out);
+                }
+            }
             TL::Enum(ed) => {
                 out.push(raw_from_span(&ed.name_span, TT_ENUM, MOD_DECLARATION));
             }
@@ -1297,7 +1319,7 @@ fn collect_language_words(source: &str, out: &mut Vec<RawToken>) {
     let mut after_hash_bracket = false;
     for spanned in &tokens {
         let (token_type, modifiers) = match &spanned.token {
-            Token::HashBracket => {
+            Token::HashBracket | Token::HashBangBracket => {
                 after_hash_bracket = true;
                 (TT_DECLARATION_KEYWORD, MOD_NONE)
             }
@@ -1310,6 +1332,7 @@ fn collect_language_words(source: &str, out: &mut Vec<RawToken>) {
             | Token::KwMut
             | Token::Export
             | Token::Import
+            | Token::Use
             | Token::As
             | Token::Dynamic
             | Token::Private
