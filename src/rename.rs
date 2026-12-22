@@ -12,7 +12,7 @@ fn is_valid_rename(symbol: Option<&IndexedSymbol>, new_name: &str) -> bool {
             return spar::naming::is_pascal_case(new_name);
         }
     }
-    spar::naming::is_camel_case(new_name) || new_name.chars().all(|ch| ch.is_ascii_uppercase() || ch.is_ascii_digit() || ch == '_')
+    spar::naming::is_value_name(new_name) || new_name.chars().all(|ch| ch.is_ascii_uppercase() || ch.is_ascii_digit() || ch == '_')
 }
 
 fn declaration_is_editable(target: &SemanticTarget, workspace_root: Option<&std::path::Path>) -> bool {

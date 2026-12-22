@@ -246,12 +246,12 @@ fn collect_structured_separator(
     if start >= end || end > source.len() {
         return;
     }
-    if let Some(relative) = source[start..end].rfind("|>") {
+    if let Some(relative) = source[start..end].rfind('|') {
         let byte = start + relative;
         if let Some(token) = raw_token_from_bytes(
             source,
             byte,
-            byte + 2,
+            byte + 1,
             TT_STRUCTURED_PIPE,
             MOD_NONE,
         ) {

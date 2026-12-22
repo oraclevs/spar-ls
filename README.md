@@ -16,7 +16,7 @@ Verify the installed build with:
 
 ```bash
 spar-ls --version
-# spar-ls 0.6.0
+# spar-ls 0.6.4-beta.1 (intelligence-core-v6)
 ```
 
 ## Portable feature matrix
@@ -45,14 +45,11 @@ Optional client capabilities only improve presentation. Core responses remain us
 Inside selective imports, completion resolves the actual target module:
 
 ```spar
-import { | } from "./utils.spar";
-import type { | } from "./types.spar";
-import pkg { | } from "std/fs";
+use mod utils::{ | };
+use pkg std::fs::{ | };
 ```
 
-Before `from "..."` is typed, `import pkg { | ` lists the exports of every bundled `std/*` module. Accepting one adds the `from "std/fs"` clause automatically (as an additional edit after the closing `}`, or by completing the whole statement when no `}` exists yet).
-
-Only legal exported symbols are offered. `import type` filters to exported `type`/`enum` declarations, and already-selected names are omitted. Canonical `struct` values use normal imports even when referenced in a type position, because structs are also constructible runtime values. Auto-import follows the same rule.
+Completion offers exported symbols from the selected module and omits names already imported. Structs use normal imports because they are also constructible values.
 
 Import-path completion covers local `.spar` modules, bundled `std/*` modules, and dependency aliases/submodules available from the current package lockfile. It performs no network access.
 
@@ -71,7 +68,7 @@ Clients advertising standard LSP snippet support may receive required-argument c
 
 ## Native shell semantics
 
-Native `shell { ... }` expressions expose these custom semantic token types through the standard LSP semantic-token protocol:
+Native shell bodies (`run { ... }`, `ShellResult` functions, `~` statements) expose these custom semantic token types through the standard LSP semantic-token protocol:
 
 - `shellCommand`
 - `shellBuiltin`
@@ -111,7 +108,7 @@ vim.filetype.add({ extension = { spar = 'spar' } })
 vim.lsp.start({
   name = 'spar-ls',
   cmd = { 'spar-ls', '--stdio' },
-  root_dir = vim.fs.root(0, { 'spar.toml', '.git' }) or vim.fn.getcwd(),
+  root_dir = vim.fs.root(0, { 'SparManifest.spar', '.git' }) or vim.fn.getcwd(),
 })
 ```
 
@@ -157,7 +154,7 @@ MIT — see [LICENSE](LICENSE).
 
 Standard token types plus these Spar-specific types (append-only legend): `section`, `task`, `taskField`, `functionGroup`, `declarationKeyword`, `shellCommand`, `shellBuiltin`, `shellArgument`, `shellFlag`, `shellOperator`, `shellRedirect`, `shellEnvironment`, `shellInterpolation`, and the standard `typeParameter`.
 
-`declarationKeyword` covers declaring words (`var`, `function`, `export`, `import`, `struct`, `type`, `task`); `keyword` covers control flow (`if`, `for`, `return`, `try`).
+`declarationKeyword` covers declaring words (`var`, `fn`, `export`, `use`, `struct`, `typeDef`, `task`); `keyword` covers control flow (`if`, `for`, `return`, `try`).
 
 Modifiers: `declaration`, `resolved`, `unresolved`, and `defaultLibrary`. `defaultLibrary` marks everything built in (built-in types, conversion functions, bundled `std` functions, shell builtins); user-declared symbols never carry it, so clients can color built-in and user-defined names differently.
 

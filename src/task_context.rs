@@ -637,13 +637,13 @@ mod tests {
 
     #[test]
     fn params_context_and_parsed_params() {
-        assert_eq!(context("task X(a: str, |"), TaskContext::Params);
-        let scope = at("task X(env: str = \"a,b\", *rest: str) {\n    run { echo |").unwrap();
+        assert_eq!(context("task X(a: string, |"), TaskContext::Params);
+        let scope = at("task X(env: string = \"a,b\", *rest: string) {\n    run { echo |").unwrap();
         assert_eq!(
             scope.params,
             vec![
-                ("env".to_string(), "str".to_string()),
-                ("rest".to_string(), "str".to_string())
+                ("env".to_string(), "string".to_string()),
+                ("rest".to_string(), "string".to_string())
             ]
         );
     }
@@ -673,6 +673,6 @@ mod tests {
 
     #[test]
     fn identifiers_named_task_at_depth_are_ignored() {
-        assert!(at("section S {\n    task: 1;\n    |").is_none());
+        assert!(at("struct S {\n    task: 1;\n    |").is_none());
     }
 }

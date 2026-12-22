@@ -1,45 +1,117 @@
 // ── Callable signature help + named-argument completion ──────────────────────
 
-fn signature_from_resolved_entry(
-    name: &str,
-    entry: &FunctionEntry,
-    origin: Option<String>,
-) -> CallableSignature {
-    CallableSignature {
-        name: name.to_string(),
-        params: entry
-            .params
-            .iter()
-            .map(|(param_name, ty)| CallableParam {
-                name: param_name.clone(),
-                ty: format_spar_type(ty),
-                has_default: entry.default_params.contains(param_name),
-                default_repr: None,
-            })
-            .collect(),
-        return_type: format_spar_type(&entry.ret),
-        is_async: entry.is_async,
-        origin,
-        argument_style: CallableArgumentStyle::Named,
-    }
+/// What `spar::intel::signature` asks the workspace index about.
+struct IndexHooks<'a> {
+    index: &'a WorkspaceIndex,
+    uri: &'a Url,
+    state: &'a DocumentState,
 }
 
-
-fn simple_receiver_chain(text: &str) -> Option<Chain> {
-    let mut parts = text.split('.');
-    let root = parts.next()?.trim();
-    if root.is_empty() || !root.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_') {
+fn imported_constructor_signature(
+    index: &WorkspaceIndex,
+    provider_uri: &Url,
+    symbols: &SymbolTable,
+    owner: &str,
+    display_name: &str,
+) -> Option<CallableSignature> {
+    let struct_entry = symbols.structs.get(&vec![owner.to_string()])
+        .filter(|entry| entry.exported && !entry.private)?;
+    let designated = symbols.constructor_for(owner);
+    if designated.is_some_and(|(_, method)| method.function.is_private) {
         return None;
     }
-    let mut steps = Vec::new();
-    for part in parts {
-        let part = part.trim();
-        if part.is_empty() || !part.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_') {
-            return None;
-        }
-        steps.push(ChainStep::Field(part.to_string()));
+    let mut signature = index.public_constructor_for_owner(provider_uri, owner)
+        .and_then(|symbol| symbol.signature.clone())
+        .or_else(|| {
+            let (_, method) = designated?;
+            let mut signature = signature_from_entry(
+                display_name, &method.function, "", None, Some(provider_uri.to_string()),
+            );
+            if method.has_receiver && signature.params.first().is_some_and(|param| param.name == "self") {
+                signature.params.remove(0);
+            }
+            signature.return_type = display_name.to_string();
+            Some(signature)
+        })?;
+    if designated.is_none() {
+        signature.params.retain(|param| {
+            struct_entry.fields.get(&param.name).is_some_and(|field| !field.is_private)
+        });
     }
-    Some(Chain { root: root.to_string(), steps })
+    signature.name = display_name.to_string();
+    signature.return_type = display_name.to_string();
+    Some(signature)
+}
+
+fn constructor_signature_for_visible_owner(
+    state: &DocumentState,
+    index: &WorkspaceIndex,
+    uri: &Url,
+    owner: &str,
+) -> Option<CallableSignature> {
+    if let Some((alias, name)) = owner.split_once("::") {
+        let provider_uri = imported_uri(state, alias)?;
+        let symbols = state.effective_import_symbols().get(alias)?;
+        return imported_constructor_signature(index, &provider_uri, symbols, name, name);
+    }
+    if let Some(local) = index.constructor_for_owner(uri, owner) {
+        return local.signature.clone();
+    }
+    for decl in &state.spliced_import_decls {
+        let original = match &decl.kind {
+            spar::ast::ImportKind::Selective(items) | spar::ast::ImportKind::TypeSelective(items) =>
+                items.iter().find(|item| item.alias.as_deref().unwrap_or(&item.name) == owner)
+                    .map(|item| item.name.as_str()),
+            spar::ast::ImportKind::Wildcard => Some(owner),
+            _ => None,
+        };
+        let Some(original) = original else { continue };
+        let Some(path) = state.spliced_import_paths.get(&decl.path) else { continue };
+        let Ok(provider_uri) = Url::from_file_path(path) else { continue };
+        let Some(symbols) = state.spliced_import_symbols.get(&decl.path) else { continue };
+        if let Some(signature) = imported_constructor_signature(index, &provider_uri, symbols, original, owner) {
+            return Some(signature);
+        }
+    }
+    None
+}
+
+impl spar::intel::signature::SignatureHooks for IndexHooks<'_> {
+    fn constructor(&self, owner: &str) -> Option<spar::intel::SignatureInfo> {
+        constructor_signature_for_visible_owner(self.state, self.index, self.uri, owner).map(Into::into)
+    }
+
+    fn callable(&self, name: &str) -> Option<spar::intel::SignatureInfo> {
+        self.index
+            .visible_callable_named(self.uri, name)
+            .and_then(|symbol| symbol.signature.clone())
+            .map(Into::into)
+    }
+
+    fn method(&self, owner: &str, name: &str, static_receiver: bool) -> Option<spar::intel::SignatureInfo> {
+        self.index
+            .visible_methods_for_owner(self.uri, owner)
+            .into_iter()
+            .find(|symbol| {
+                symbol.name == name
+                    && matches!(
+                        (static_receiver, symbol.method_receiver),
+                        (true, Some(IndexedMethodReceiver::Static))
+                            | (false, Some(IndexedMethodReceiver::Shared | IndexedMethodReceiver::Mutable))
+                    )
+            })
+            .and_then(|symbol| symbol.signature.clone())
+            .map(Into::into)
+    }
+
+    fn declared(&self, name: &str) -> Option<spar::intel::SignatureInfo> {
+        self.index
+            .symbols_for_uri(self.uri)
+            .iter()
+            .find(|symbol| symbol.name == name && symbol.signature.is_some())
+            .and_then(|symbol| symbol.signature.clone())
+            .map(Into::into)
+    }
 }
 
 fn resolve_method_symbol<'a>(
@@ -52,16 +124,12 @@ fn resolve_method_symbol<'a>(
 ) -> Option<&'a IndexedSymbol> {
     let (receiver_text, method_name) = callee.rsplit_once('.')?;
     let symbols = state.effective_symbols()?;
-    let static_receiver = if !receiver_text.contains('.') {
-        let path = vec![receiver_text.to_string()];
-        symbols.sections.get(&path).is_some_and(|section| section.canonical)
-    } else {
-        false
-    };
+    let static_receiver = !receiver_text.contains('.')
+        && symbols.structs.contains_key(&vec![receiver_text.to_string()]);
     let owner = if static_receiver {
         receiver_text.to_string()
     } else {
-        let chain = simple_receiver_chain(receiver_text)?;
+        let chain = spar::intel::signature::simple_receiver_chain(receiver_text)?;
         let scope = local_names_at(source, offset);
         let ty = type_of_chain(&chain, &scope, symbols, 0)?;
         owner_name_for_type(&ty)?.to_string()
@@ -79,18 +147,6 @@ fn resolve_method_symbol<'a>(
         })
 }
 
-fn resolve_method_signature(
-    state: &DocumentState,
-    index: &WorkspaceIndex,
-    uri: &Url,
-    source: &str,
-    offset: usize,
-    callee: &str,
-) -> Option<CallableSignature> {
-    resolve_method_symbol(state, index, uri, source, offset, callee)
-        .and_then(|symbol| symbol.signature.clone())
-}
-
 fn resolve_callable_named(
     state: &DocumentState,
     index: &WorkspaceIndex,
@@ -99,117 +155,104 @@ fn resolve_callable_named(
     offset: usize,
     callee: &str,
 ) -> Option<CallableSignature> {
+    let callee = if callee == "Self" || callee.starts_with("Self::") {
+        let owner = owner_name_for_type(self_owner_at_offset(state, offset)?)?;
+        format!("{owner}{}", &callee[4..])
+    } else {
+        callee.to_string()
+    };
+    if let Some(candidates) = overload_signatures(state, index, uri, &callee, offset) {
+        return (candidates.len() == 1).then(|| candidates.into_iter().next()).flatten();
+    }
+    let hooks = IndexHooks { index, uri, state };
+    let env = spar::intel::signature::SignatureEnv {
+        symbols: state.effective_symbols(),
+        imports: state.effective_import_symbols(),
+        hooks: &hooks,
+    };
+    spar::intel::signature::resolve_callee(&env, source, offset, &callee).map(Into::into)
+}
+
+fn overload_signatures(
+    state: &DocumentState,
+    index: &WorkspaceIndex,
+    uri: &Url,
+    callee: &str,
+    offset: usize,
+) -> Option<Vec<CallableSignature>> {
+    let root = state.effective_symbols()?;
+    let imported = callee.split_once("::").and_then(|(alias, name)| {
+        state.effective_import_symbols().get(alias).map(|symbols| (alias, name, symbols))
+    });
+    let (symbols, name, owner_uri) = if root.overloads.contains_key(callee) {
+        (root, callee, callee.split_once("::")
+            .and_then(|(alias, _)| imported_uri(state, alias))
+            .unwrap_or_else(|| uri.clone()))
+    } else if let Some((alias, name, symbols)) = imported {
+        (symbols, name, imported_uri(state, alias)?)
+    } else {
+        return None;
+    };
+    let others = symbols.overloads.get(name)?;
+    let first = symbols.functions.get(name).or_else(|| symbols.imported_functions.get(name))?;
+    let callee_offset = state.source.get(..offset.min(state.source.len()))
+        .and_then(|prefix| prefix.rmatch_indices(callee).find(|(start, _)| {
+            lexical_state_at(&state.source, *start) == CursorLexicalState::Code
+                && state.source.get(start + callee.len()..).is_some_and(|tail| {
+                    tail.trim_start().starts_with('(') || tail.trim_start().starts_with('<')
+                })
+        }))
+        .map(|(start, _)| start + callee.len().saturating_sub(1))
+        .unwrap_or(offset);
+    let selected = selected_overload_span(state, callee_offset);
+    let owner_source_owned = (owner_uri != *uri).then(|| owner_uri.to_file_path().ok()
+        .and_then(|path| std::fs::read_to_string(path).ok())).flatten();
+    let owner_source = if owner_uri == *uri { Some(state.source.as_str()) } else { owner_source_owned.as_deref() };
+    let display_name = name.rsplit("::").next().unwrap_or(name);
+    let candidates = std::iter::once(first).chain(others).filter(|entry| {
+        selected.as_ref().is_none_or(|span| {
+            entry.span.start == span.start && entry.span.end == span.end
+        })
+    }).map(|entry| {
+        let indexed = index.symbols_for_uri(&owner_uri).iter().find(|symbol| {
+            symbol.kind == IndexedSymbolKind::Function
+                && symbol.name == display_name
+                && owner_source.is_some_and(|source| {
+                    symbol.selection_range.start == byte_offset_to_lsp_position(source, entry.span.start)
+                })
+        });
+        indexed.and_then(|symbol| symbol.signature.clone()).unwrap_or_else(|| {
+            signature_from_entry(display_name, entry, &state.source, None, Some(owner_uri.to_string()))
+        })
+    }).collect::<Vec<_>>();
+    Some(candidates)
+}
+
+fn indexed_signature_doc<'a>(
+    state: &DocumentState,
+    index: &'a WorkspaceIndex,
+    uri: &Url,
+    source: &str,
+    offset: usize,
+    callee: &str,
+) -> Option<&'a str> {
     if callee.contains('.') {
-        return resolve_method_signature(state, index, uri, source, offset, callee);
+        return resolve_method_symbol(state, index, uri, source, offset, callee)?
+            .documentation
+            .as_deref();
     }
-
-    if !callee.contains("::") {
-        if let Some(symbols) = state.effective_symbols() {
-            let path = vec![callee.to_string()];
-            if symbols.sections.get(&path).is_some_and(|section| section.canonical) {
-                if let Some(signature) = index
-                    .visible_constructor_for_owner(uri, callee)
-                    .and_then(|symbol| symbol.signature.clone())
-                {
-                    return Some(signature);
-                }
-            }
-        }
-        let callable_in_scope = state
-            .effective_symbols()
-            .and_then(|symbols| symbols.globals.get(callee))
-            .is_some_and(|entry| matches!(
-                entry,
-                GlobalEntry::Var { ty: SparType::Function { .. }, .. }
-            ));
-        if callable_in_scope {
-            if let Some(signature) = index
-                .visible_callable_named(uri, callee)
-                .and_then(|symbol| symbol.signature.clone())
-            {
-                return Some(signature);
-            }
-        }
-    }
-
-    let segments = callee.split("::").collect::<Vec<_>>();
-
-    // Aliased import call: `module::function(...)`.
-    if segments.len() == 2 {
-        let qualifier = segments[0];
-        let member = segments[1];
-        if let Some(imported) = state.effective_import_symbols().get(qualifier) {
-            if let Some(entry) = imported.functions.get(member) {
-                return Some(signature_from_resolved_entry(
-                    member,
-                    entry,
-                    Some(qualifier.to_string()),
-                ));
-            }
-        }
-
-        // Local function-group call: `Group::member(...)`.
-        if let Some(symbols) = state.effective_symbols() {
-            if let Some(group) = symbols.function_groups.get(qualifier) {
-                if let Some(entry) = group.functions.get(member) {
-                    return Some(signature_from_resolved_entry(
-                        member,
-                        entry,
-                        Some(qualifier.to_string()),
-                    ));
-                }
-            }
-        }
-    }
-
-    // Cross-file function-group call: `module::Group::member(...)`.
-    if segments.len() == 3 {
-        let import_alias = segments[0];
-        let group_name = segments[1];
-        let member = segments[2];
-        if let Some(imported) = state.effective_import_symbols().get(import_alias) {
-            if let Some(group) = imported.function_groups.get(group_name) {
-                if let Some(entry) = group.functions.get(member) {
-                    return Some(signature_from_resolved_entry(
-                        member,
-                        entry,
-                        Some(format!("{import_alias}::{group_name}")),
-                    ));
-                }
-            }
-        }
-    }
-
-    if let Some(symbols) = state.effective_symbols() {
-        if let Some(entry) = symbols.functions.get(callee).or_else(|| symbols.imported_functions.get(callee)) {
-            if let Some(indexed) = index
-                .symbols_for_uri(uri)
-                .iter()
-                .find(|symbol| symbol.name == callee && symbol.signature.is_some())
-            {
-                if let Some(signature) = &indexed.signature {
-                    return Some(signature.clone());
-                }
-            }
-            return Some(signature_from_resolved_entry(callee, entry, None));
-        }
-        if let Some(task) = symbols.tasks.get(callee) {
-            return Some(CallableSignature {
-                name: callee.to_string(),
-                params: task.params.iter().map(|(name, ty)| CallableParam {
-                    name: name.clone(),
-                    ty: format_spar_type(ty),
-                    has_default: false,
-                    default_repr: None,
-                }).collect(),
-                return_type: "task".to_string(),
-                is_async: false,
-                origin: None,
-                argument_style: CallableArgumentStyle::Named,
-            });
-        }
-    }
-    None
+    let (owner_uri, semantic_path) = match callee.split_once("::") {
+        Some((prefix, rest)) if state.import_paths.contains_key(prefix) => (
+            Url::from_file_path(state.import_paths.get(prefix)?).ok()?,
+            rest,
+        ),
+        _ => (uri.clone(), callee),
+    };
+    index
+        .symbols_for_uri(&owner_uri)
+        .iter()
+        .find(|symbol| symbol.semantic_path == semantic_path && symbol.signature.is_some())
+        .and_then(|symbol| symbol.documentation.as_deref())
 }
 
 fn signature_help_at(
@@ -222,44 +265,43 @@ fn signature_help_at(
     let EditorContext::CallArguments { callee, supplied, active_parameter, value_of } = editor_context(source, state.ast.as_ref(), offset) else {
         return None;
     };
-    let signature = resolve_callable_named(state, index, uri, source, offset, &callee)?;
-    let mut active = active_parameter as usize;
-    if active >= signature.params.len() {
-        active = signature.params.len().saturating_sub(1);
-    }
-    // Named arguments can arrive out of positional order. Prefer the first
-    // still-missing parameter after a comma when possible.
-    if !supplied.is_empty() && active_parameter as usize >= supplied.len() {
-        if let Some((index, _)) = signature.params.iter().enumerate().find(|(_, param)| !supplied.contains(&param.name)) {
-            active = index;
+    let overloads = overload_signatures(state, index, uri, &callee, offset);
+    let is_overload = overloads.is_some();
+    let candidates = if let Some(overloads) = overloads {
+        overloads.into_iter().filter(|signature| {
+            supplied.iter().all(|name| signature.params.iter().any(|param| &param.name == name))
+                && value_of.as_ref().is_none_or(|name| signature.params.iter().any(|param| &param.name == name))
+        }).collect::<Vec<_>>()
+    } else {
+        vec![resolve_callable_named(state, index, uri, source, offset, &callee)?]
+    };
+    if candidates.is_empty() { return None; }
+    let mut signatures = Vec::new();
+    for candidate in candidates {
+        let mut signature: spar::intel::SignatureInfo = candidate.into();
+        if let Some(doc) = (!is_overload)
+            .then(|| indexed_signature_doc(state, index, uri, source, offset, &callee)).flatten() {
+            signature.doc = Some(match signature.doc {
+                Some(origin) => format!("{doc}\n\n{origin}"),
+                None => doc.to_string(),
+            });
         }
-    }
-    // A named argument in progress (`b: |`) pins the active parameter by name.
-    if let Some(name) = &value_of {
-        if let Some((position, _)) = signature.params.iter().enumerate().find(|(_, param)| &param.name == name) {
-            active = position;
-        }
-    }
-    let parameters = signature.params.iter().map(|param| {
-        let mut label = format!("{}: {}", param.name, param.ty);
-        if param.has_default {
-            label.push_str(" = ");
-            label.push_str(param.default_repr.as_deref().unwrap_or("…"));
-        }
-        ParameterInformation {
-            label: ParameterLabel::Simple(label),
+        let active = spar::intel::signature::active_index(&signature.params, &supplied, active_parameter, value_of.as_deref());
+        let parameters = signature.params.iter().map(|param| ParameterInformation {
+            label: ParameterLabel::Simple(param.label()),
             documentation: None,
-        }
-    }).collect();
-    Some(SignatureHelp {
-        signatures: vec![SignatureInformation {
+        }).collect();
+        signatures.push(SignatureInformation {
             label: signature.label(),
-            documentation: signature.origin.as_ref().map(|origin| Documentation::String(format!("Defined in {origin}"))),
+            documentation: signature.doc.clone().map(Documentation::String),
             parameters: Some(parameters),
             active_parameter: Some(active as u32),
-        }],
-        active_signature: Some(0),
-        active_parameter: Some(active as u32),
+        });
+    }
+    Some(SignatureHelp {
+        active_signature: (signatures.len() == 1).then_some(0),
+        active_parameter: signatures.first().and_then(|signature| signature.active_parameter),
+        signatures,
     })
 }
 
@@ -312,15 +354,31 @@ fn named_argument_completion_items(
     else {
         return None;
     };
-    let signature = resolve_callable_named(state, index, uri, source, offset, &callee)?;
-    if signature.argument_style != CallableArgumentStyle::Named {
-        return None;
-    }
     if value_of.is_some() {
         // Value position: general expression completion takes over (see `expected_value_type`).
         return None;
     }
-    Some(named_parameter_items(&signature, &supplied))
+    if let Some(candidates) = overload_signatures(state, index, uri, &callee, offset) {
+        let mut candidates = candidates.into_iter().filter(|signature| {
+            supplied.iter().all(|name| signature.params.iter().any(|param| &param.name == name))
+        });
+        let first = candidates.next()?;
+        let mut items = named_parameter_items(&first, &supplied);
+        for candidate in candidates {
+            let names = named_parameter_items(&candidate, &supplied);
+            items.retain_mut(|item| {
+                let Some(other) = names.iter().find(|other| other.label == item.label) else {
+                    return false;
+                };
+                if item.detail != other.detail { item.detail = None; }
+                true
+            });
+        }
+        return Some(items);
+    }
+    let signature = resolve_callable_named(state, index, uri, source, offset, &callee)?;
+    (signature.argument_style == CallableArgumentStyle::Named)
+        .then(|| named_parameter_items(&signature, &supplied))
 }
 
 /// In `f(param: |)`, the declared type of `param`, used to rank matching locals first.
@@ -336,7 +394,14 @@ fn expected_value_type(
     else {
         return None;
     };
-    let signature = resolve_callable_named(state, index, uri, source, offset, &callee)?;
+    let signature = if let Some(candidates) = overload_signatures(state, index, uri, &callee, offset) {
+        let mut candidates = candidates.into_iter();
+        let first = candidates.next()?;
+        let expected = first.params.iter().find(|param| param.name == param_name)?.ty.clone();
+        candidates.all(|signature| signature.params.iter().any(|param| param.name == param_name && param.ty == expected)).then_some(first)?
+    } else {
+        resolve_callable_named(state, index, uri, source, offset, &callee)?
+    };
     if signature.argument_style != CallableArgumentStyle::Named {
         return None;
     }
