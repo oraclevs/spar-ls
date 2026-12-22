@@ -2,7 +2,9 @@
 
 struct DocumentState {
     source: String,
+    version: Option<i32>,
     ast: Option<Program>,
+    attributes: Option<spar::attributes::AttributeRegistry>,
     symbols: Option<SymbolTable>,
     import_symbols: HashMap<String, SymbolTable>,
     /// Resolved source path for namespace/aliased imports, keyed by the
@@ -29,6 +31,8 @@ struct DocumentState {
     #[allow(dead_code)]
     result: Option<EvalResult>,
     errors: Vec<SparError>,
+    warnings: Vec<spar::naming::NamingWarning>,
+    lints: Vec<spar::lints::LintDiagnostic>,
     last_good_symbols: Option<SymbolTable>,
     last_good_import_symbols: HashMap<String, SymbolTable>,
     /// Symbols of this file with its unparsable statements blanked out;
@@ -41,25 +45,52 @@ impl DocumentState {
     fn diagnostics(&self) -> Vec<Diagnostic> {
         self.errors
             .iter()
+            .filter(|error| !self.lints.iter().any(|lint| {
+                lint.is_error()
+                    && diagnostics::error_span(error) == &lint.span
+                    && diagnostics::error_message(error).starts_with(lint.code)
+            }))
             .map(|error| {
                 let mut diagnostic = spar_error_to_diagnostic(error);
-                if diagnostic.code
-                    == Some(NumberOrString::String("structured-pipe".to_string()))
+                if diagnostics::error_span(error).file == 0
+                    && matches!(error.base(), SparError::ParseError { .. })
+                    && diagnostics::error_message(error).starts_with("expected a name, found")
                 {
+                    let start = diagnostics::error_span(error).start.min(self.source.len());
+                    let before = self.source[..start].trim_end();
+                    if before.ends_with('.') && !before.ends_with("..") {
+                        let dot = before.len() - 1;
+                        diagnostic.range = Range {
+                            start: byte_offset_to_lsp_position(&self.source, dot),
+                            end: byte_offset_to_lsp_position(&self.source, dot + 1),
+                        };
+                        diagnostic.message = "incomplete member access: expected a name after '.'".into();
+                    }
+                }
+                if diagnostic.code == Some(NumberOrString::String("structured-pipe".to_string())) {
                     if let Some(message) = structured_pipe_contextual_diagnostic(self, error) {
                         diagnostic.message = message;
                     }
                 }
                 diagnostic
             })
+            .chain(self.warnings.iter().map(naming_warning_to_diagnostic))
+            .chain(self.lints.iter().map(|lint| diagnostics::lint_to_diagnostic(lint, &self.source)))
             .collect()
     }
 
     fn effective_symbols(&self) -> Option<&SymbolTable> {
         self.symbols
             .as_ref()
-            .or(self.last_good_symbols.as_ref())
             .or(self.repaired_symbols.as_ref())
+            .or(self.last_good_symbols.as_ref())
+    }
+
+    #[cfg(test)]
+    fn semantic_snapshot(&self) -> Option<spar::SemanticSnapshot> {
+        self.effective_symbols()
+            .cloned()
+            .map(spar::SemanticSnapshot::new)
     }
 
     fn effective_import_symbols(&self) -> &HashMap<String, SymbolTable> {

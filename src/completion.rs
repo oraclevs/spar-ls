@@ -1,21 +1,22 @@
 // ── Completion builders ───────────────────────────────────────────────────────
 
 fn keyword_items() -> Vec<CompletionItem> {
-    [
-        // declaration keywords
-        "var", "export", "private", "import", "dynamic", "as", "struct", "type", "function",
-        "schema", "task", "try", "catch",
-        // control keywords
-        "if", "else", "for", "in", "break", "continue", "return", "mut", // literals
-        "true", "false",
-    ]
-    .iter()
-    .map(|kw| CompletionItem {
-        label: kw.to_string(),
+    let mut items: Vec<CompletionItem> = spar::intel::scope::KEYWORDS
+        .iter()
+        .map(|kw| CompletionItem {
+            label: kw.to_string(),
+            kind: Some(CompletionItemKind::KEYWORD),
+            ..Default::default()
+        })
+        .collect();
+    items.push(CompletionItem {
+        label: "const fn".into(),
         kind: Some(CompletionItemKind::KEYWORD),
+        detail: Some("compile-time function".into()),
+        insert_text: Some("const fn ".into()),
         ..Default::default()
-    })
-    .collect()
+    });
+    items
 }
 
 fn package_metadata_completion_items(
@@ -25,39 +26,126 @@ fn package_metadata_completion_items(
 ) -> Option<Vec<CompletionItem>> {
     let file_name = path.file_name()?.to_str()?;
     let prefix = source.get(..offset)?;
-    let section = ["Package", "Dependencies", "Overrides", "Lock"]
-        .into_iter()
-        .filter_map(|name| prefix.rfind(&format!("[{name}]")).map(|at| (at, name)))
-        .max_by_key(|(at, _)| *at)?
-        .1;
-    let section_prefix = &prefix[prefix.rfind(&format!("[{section}]")).unwrap_or(0)..];
-    if section_prefix.matches('{').count() <= section_prefix.matches('}').count() {
+    if file_name == spar::package::PACKAGE_MANIFEST_FILE {
+        return record_manifest_completion(prefix);
+    }
+    let (struct_at, manifest_struct) = [
+        "Package",
+        "Dependencies",
+        "Overrides",
+        "Native",
+        "Runtime",
+        "Lock",
+    ]
+    .into_iter()
+    .filter_map(|name| prefix.rfind(&format!("struct {name}")).map(|at| (at, name)))
+    .max_by_key(|(at, _)| *at)?;
+    let struct_prefix = &prefix[struct_at..];
+    if struct_prefix.matches('{').count() <= struct_prefix.matches('}').count() {
         return None;
     }
 
     let current_line = prefix.rsplit_once('\n').map_or(prefix, |(_, line)| line);
     if file_name == spar::package::PACKAGE_MANIFEST_FILE
-        && section == "Package"
+        && manifest_struct == "Package"
         && current_line.contains("kind:")
     {
         return Some(value_items(&["application", "library", "config"]));
+    }
+    if file_name == spar::package::PACKAGE_MANIFEST_FILE && manifest_struct == "Runtime" {
+        let typed_key = current_line.split_once(':').map(|(key, _)| key.trim());
+        if let Some((_, "bool", _, _)) = spar::runtime_config::KEYS
+            .iter()
+            .find(|(key, ..)| Some(*key) == typed_key)
+        {
+            return Some(value_items(&["true", "false"]));
+        }
+        if typed_key.is_some() {
+            return None;
+        }
+        return Some(
+            spar::runtime_config::KEYS
+                .iter()
+                .filter(|(key, ..)| !struct_prefix.contains(&format!("{key}:")))
+                .map(|(key, ty, _, doc)| CompletionItem {
+                    label: (*key).to_string(),
+                    kind: Some(CompletionItemKind::FIELD),
+                    detail: Some(format!(
+                        "{ty} — replaces the matching SPAR_* environment variable"
+                    )),
+                    documentation: Some(Documentation::String((*doc).to_string())),
+                    insert_text: Some(match *ty {
+                        "bool" => format!("{key}: bool = ${{1|true,false|}};"),
+                        "int" => format!("{key}: int = ${{1:1}};"),
+                        _ => format!("{key}: string = \"$1\";"),
+                    }),
+                    insert_text_format: Some(InsertTextFormat::SNIPPET),
+                    ..Default::default()
+                })
+                .collect(),
+        );
     }
     if file_name == spar::package::PACKAGE_LOCK_FILE && current_line.contains("sourceKind:") {
         return Some(value_items(&["github", "path"]));
     }
 
-    let fields: &[(&str, &str)] = match (file_name, section) {
+    let fields: &[(&str, &str)] = match (file_name, manifest_struct) {
         (spar::package::PACKAGE_MANIFEST_FILE, "Package") => &[
             ("name", "name: \"${1:package-name}\";"),
             ("version", "version: \"${1:0.1.0}\";"),
             ("kind", "kind: \"${1:application}\";"),
             ("entry", "entry: \"${1:src/main.spar}\";"),
         ],
-        (spar::package::PACKAGE_MANIFEST_FILE, "Dependencies") => &[
-            ("github dependency", "${1:alias}: str = \"github:${2:owner/repository@1.0.0}\";"),
-            ("local dependency", "${1:alias}: str = \"path:${2:../package}\";"),
+        (spar::package::PACKAGE_MANIFEST_FILE, "Native") => &[
+            ("module", "module: string = \"${1:nativeModule}\";"),
+            ("abi", "abi: string = \"spar-native-1\";"),
+            (
+                "capabilities",
+                "capabilities: string = \"${1:strings,bytes,resources}\";",
+            ),
+            (
+                "interface",
+                "interface: string = \"${1:native/interface.json}\";",
+            ),
+            (
+                "linuxX8664Gnu",
+                "linuxX8664Gnu: string = \"${1:native/linux_x86_64_gnu/module.so}\";",
+            ),
+            (
+                "linuxX8664Musl",
+                "linuxX8664Musl: string = \"${1:native/linux_x86_64_musl/module.so}\";",
+            ),
+            (
+                "linuxAarch64Gnu",
+                "linuxAarch64Gnu: string = \"${1:native/linux_aarch64_gnu/module.so}\";",
+            ),
+            (
+                "macosX8664",
+                "macosX8664: string = \"${1:native/macos_x86_64/module.dylib}\";",
+            ),
+            (
+                "macosAarch64",
+                "macosAarch64: string = \"${1:native/macos_aarch64/module.dylib}\";",
+            ),
+            (
+                "windowsX8664Msvc",
+                "windowsX8664Msvc: string = \"${1:native/windows_x86_64_msvc/module.dll}\";",
+            ),
         ],
-        (spar::package::PACKAGE_MANIFEST_FILE, "Overrides") => &[("local override", "${1:alias}: str = \"path:${2:../package}\";")],
+        (spar::package::PACKAGE_MANIFEST_FILE, "Dependencies") => &[
+            (
+                "github dependency",
+                "${1:alias}: string = \"github:${2:owner/repository@1.0.0}\";",
+            ),
+            (
+                "local dependency",
+                "${1:alias}: string = \"path:${2:../package}\";",
+            ),
+        ],
+        (spar::package::PACKAGE_MANIFEST_FILE, "Overrides") => &[(
+            "local override",
+            "${1:alias}: string = \"path:${2:../package}\";",
+        )],
         (spar::package::PACKAGE_LOCK_FILE, "Lock") => &[
             ("formatVersion", "formatVersion: 1;"),
             ("root", "root: [SparLockedDependency] = [$1];"),
@@ -69,7 +157,7 @@ fn package_metadata_completion_items(
         fields
             .iter()
             .filter(|(label, _)| {
-                label.contains(' ') || !section_prefix.contains(&format!("{label}:"))
+                label.contains(' ') || !struct_prefix.contains(&format!("{label}:"))
             })
             .map(|(label, insert_text)| CompletionItem {
                 label: (*label).to_string(),
@@ -80,6 +168,183 @@ fn package_metadata_completion_items(
             })
             .collect(),
     )
+}
+
+fn record_manifest_completion(prefix: &str) -> Option<Vec<CompletionItem>> {
+    let manifest = &prefix[prefix.rfind("var sparConfig: Record")?..];
+    let mut open_braces = Vec::new();
+    for (offset, byte) in masked_code(manifest).bytes().enumerate() {
+        match byte {
+            b'{' => open_braces.push(offset),
+            b'}' => { open_braces.pop(); }
+            _ => {}
+        }
+    }
+    let depth = open_braces.len();
+    if depth == 0 {
+        return None;
+    }
+    let line = prefix.rsplit_once('\n').map_or(prefix, |(_, line)| line);
+    if depth == 1 {
+        if line.contains("kind:") {
+            return Some(value_items(&["application", "library", "config"]));
+        }
+        return Some(
+            spar::package::metadata::MANIFEST_FIELDS
+                .iter()
+                .filter(|field| !manifest.contains(&format!("{}:", field.name)))
+                .map(|field| CompletionItem {
+                    label: field.name.into(),
+                    kind: Some(CompletionItemKind::FIELD),
+                    detail: Some(field.ty.into()),
+                    documentation: Some(Documentation::String(field.docs.into())),
+                    insert_text: Some(match field.ty {
+                        "string" => format!("{}: \"$1\";", field.name),
+                        _ => format!("{}: {{ $1 }};", field.name),
+                    }),
+                    insert_text_format: Some(InsertTextFormat::SNIPPET),
+                    ..Default::default()
+                })
+                .collect(),
+        );
+    }
+    let open = *open_braces.last()?;
+    let section = manifest[..open]
+        .trim_end()
+        .strip_suffix(':')?
+        .split_whitespace()
+        .last()?;
+    if section == "lints" {
+        return Some(["errors", "warnings"].into_iter()
+            .filter(|name| !manifest[open..].contains(&format!("{name}:")))
+            .map(|name| CompletionItem {
+                label: name.into(),
+                kind: Some(CompletionItemKind::FIELD),
+                detail: Some("lint levels".into()),
+                insert_text: Some(format!("{name}: {{ $1 }};")),
+                insert_text_format: Some(InsertTextFormat::SNIPPET),
+                ..Default::default()
+            }).collect());
+    }
+    if matches!(section, "errors" | "warnings") && manifest[..open].contains("lints:") {
+        if let Some((name, _)) = line.trim().split_once(':') {
+            if spar::lints::rule(name.trim()).is_some() || spar::lints::group(name.trim()).is_some() {
+                return Some(value_items(&["true", "false"]));
+            }
+        }
+        let lint_section = &manifest[manifest.rfind("lints:")?..];
+        return Some(spar::lints::RULES.iter()
+            .filter(|rule| !lint_section.contains(&format!("{}:", rule.name)))
+            .map(|rule| CompletionItem {
+                label: rule.name.into(),
+                kind: Some(CompletionItemKind::FIELD),
+                detail: Some(format!("{} · default {:?}", rule.code, rule.default)),
+                documentation: Some(Documentation::String(rule.explanation.into())),
+                insert_text: Some(format!("{}: true;", rule.name)),
+                ..Default::default()
+            }).collect());
+    }
+    if section == "native" {
+        return Some(
+            ["module", "abi", "capabilities", "interface"]
+                .into_iter()
+                .chain(spar::package::manifest::NATIVE_TARGETS.iter().copied())
+                .filter(|name| !manifest[open..].contains(&format!("{name}:")))
+                .map(|name| CompletionItem {
+                    label: name.into(),
+                    kind: Some(CompletionItemKind::FIELD),
+                    detail: Some("string".into()),
+                    insert_text: Some(format!("{name}: \"$1\";")),
+                    insert_text_format: Some(InsertTextFormat::SNIPPET),
+                    ..Default::default()
+                })
+                .collect(),
+        );
+    }
+    if section == "runtime" {
+        if let Some((_, "bool", _, _)) = spar::runtime_config::KEYS
+            .iter()
+            .find(|(key, ..)| line.trim_start().starts_with(&format!("{key}:")))
+        {
+            return Some(value_items(&["true", "false"]));
+        }
+        return Some(
+            spar::runtime_config::KEYS
+                .iter()
+                .filter(|(key, ..)| !manifest[open..].contains(&format!("{key}:")))
+                .map(|(key, ty, _, doc)| CompletionItem {
+                    label: (*key).into(),
+                    kind: Some(CompletionItemKind::FIELD),
+                    detail: Some((*ty).into()),
+                    documentation: Some(Documentation::String((*doc).into())),
+                    insert_text: Some(format!("{key}: $1;")),
+                    insert_text_format: Some(InsertTextFormat::SNIPPET),
+                    ..Default::default()
+                })
+                .collect(),
+        );
+    }
+    if section == "env" && line.contains("getEnvOr(") {
+        return Some(
+            ["key", "fallback"]
+                .into_iter()
+                .filter(|name| !line.contains(&format!("{name}:")))
+                .map(|name| CompletionItem {
+                    label: name.into(),
+                    kind: Some(CompletionItemKind::PROPERTY),
+                    detail: Some(
+                        if name == "key" {
+                            "string"
+                        } else {
+                            "scalar matching the env value"
+                        }
+                        .into(),
+                    ),
+                    insert_text: Some(format!("{name}:$1")),
+                    insert_text_format: Some(InsertTextFormat::SNIPPET),
+                    ..Default::default()
+                })
+                .collect(),
+        );
+    }
+    None
+}
+
+/// Hover docs for a key inside `sparConfig.runtime`.
+pub(crate) fn runtime_key_hover_at(
+    path: &std::path::Path,
+    source: &str,
+    offset: usize,
+) -> Option<String> {
+    if path.file_name()?.to_str()? != spar::package::PACKAGE_MANIFEST_FILE {
+        return None;
+    }
+    let prefix = source.get(..offset.min(source.len()))?;
+    let manifest_at = prefix.rfind("var sparConfig: Record")?;
+    let struct_at = prefix.rfind("runtime:")?;
+    if struct_at < manifest_at {
+        return None;
+    }
+    let struct_prefix = &prefix[struct_at..];
+    if struct_prefix.matches('{').count() <= struct_prefix.matches('}').count() {
+        return None;
+    }
+    let line_start = prefix.rfind('\n').map_or(0, |i| i + 1);
+    let line_end = source[offset.min(source.len())..]
+        .find('\n')
+        .map_or(source.len(), |i| offset + i);
+    let line = &source[line_start..line_end];
+    let key = line.split_once(':')?.0.trim();
+    // Only when the cursor is on the key itself.
+    if offset > line_start + line.find(key)? + key.len() {
+        return None;
+    }
+    let (name, ty, env, doc) = spar::runtime_config::KEYS
+        .iter()
+        .find(|(k, ..)| *k == key)?;
+    Some(format!(
+        "**`{name}`**: `{ty}`\n\n{doc}\n\nEnvironment variable: `{env}`. Precedence: `--runtime {name}=…` flag > environment > this manifest > default."
+    ))
 }
 
 fn value_items(values: &[&str]) -> Vec<CompletionItem> {
@@ -94,10 +359,9 @@ fn value_items(values: &[&str]) -> Vec<CompletionItem> {
         .collect()
 }
 
-
 // ── Structured-pipe completion ─────────────────────────────────────────────
 
-/// Return the byte offsets of top-level `|>` operators in `text`. Strings and
+/// Return the byte offsets of top-level value-pipe operators in `text`. Strings and
 /// comments are already blanked by `masked_code`; nesting keeps pipes inside
 /// call arguments/closures from being mistaken for the current pipeline.
 fn structured_pipe_statement_start(source: &str, offset: usize) -> usize {
@@ -133,7 +397,7 @@ fn top_level_structured_pipes(text: &str) -> Vec<usize> {
     let mut bracket = 0i32;
     let mut brace = 0i32;
     let mut index = 0usize;
-    while index + 1 < bytes.len() {
+    while index < bytes.len() {
         match bytes[index] {
             b'(' => paren += 1,
             b')' => paren = (paren - 1).max(0),
@@ -141,9 +405,14 @@ fn top_level_structured_pipes(text: &str) -> Vec<usize> {
             b']' => bracket = (bracket - 1).max(0),
             b'{' => brace += 1,
             b'}' => brace = (brace - 1).max(0),
-            b'|' if bytes[index + 1] == b'>' && paren == 0 && bracket == 0 && brace == 0 => {
+            b'|' if paren == 0
+                && bracket == 0
+                && brace == 0
+                && bytes.get(index + 1) != Some(&b'|')
+                && (index == 0 || bytes[index - 1] != b'|') =>
+            {
                 out.push(index);
-                index += 2;
+                index += pipe_operator_width(text, index);
                 continue;
             }
             _ => {}
@@ -153,17 +422,38 @@ fn top_level_structured_pipes(text: &str) -> Vec<usize> {
     out
 }
 
+fn pipe_operator_width(text: &str, at: usize) -> usize {
+    if text.as_bytes().get(at + 1) == Some(&b'>') {
+        2
+    } else {
+        1
+    }
+}
+
 fn strip_pipeline_assignment_prefix(text: &str) -> &str {
     let trimmed = text.trim();
     if let Some(rest) = trimmed.strip_prefix("return ") {
         return rest.trim();
     }
-    // A pipeline commonly appears as the RHS of `var x = ...` or an
-    // assignment. The final standalone `=` before the pipeline is the RHS
-    // boundary; comparison operators are deliberately ignored.
-    let bytes = trimmed.as_bytes();
+    // Only a statement-level assignment separates the expression; a scope
+    // may contain its own local assignments before the pipe.
+    let masked = masked_code(trimmed);
+    let bytes = masked.as_bytes();
     let mut candidate = None;
+    let (mut paren, mut bracket, mut brace) = (0i32, 0i32, 0i32);
     for (index, byte) in bytes.iter().enumerate() {
+        match byte {
+            b'(' => paren += 1,
+            b')' => paren -= 1,
+            b'[' => bracket += 1,
+            b']' => bracket -= 1,
+            b'{' => brace += 1,
+            b'}' => brace -= 1,
+            _ => {}
+        }
+        if paren != 0 || bracket != 0 || brace != 0 {
+            continue;
+        }
         if *byte != b'=' {
             continue;
         }
@@ -220,7 +510,10 @@ fn atomic_pipeline_input_type(
     // completion type-aware without reparsing the user's incomplete statement.
     if let Some(open) = trimmed.find('(') {
         let name = trimmed[..open].trim();
-        if name.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == ':') {
+        if name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == ':')
+        {
             if let Some(entry) = symbols
                 .functions
                 .get(name)
@@ -229,7 +522,7 @@ fn atomic_pipeline_input_type(
                 return Some(entry.ret.clone());
             }
             let path = vec![name.to_string()];
-            if symbols.sections.get(&path).is_some_and(|section| section.canonical) {
+            if symbols.structs.contains_key(&path) {
                 return Some(SparType::Named(name.to_string()));
             }
         }
@@ -260,24 +553,31 @@ fn bind_pipeline_type_parameters(
             _ => false,
         },
         SparType::Applied { name, arguments } => match actual {
-            SparType::Applied { name: actual_name, arguments: actual_arguments }
-                if name == actual_name && arguments.len() == actual_arguments.len() =>
-            {
-                arguments.iter().zip(actual_arguments).all(|(expected, actual)| {
+            SparType::Applied {
+                name: actual_name,
+                arguments: actual_arguments,
+            } if name == actual_name && arguments.len() == actual_arguments.len() => arguments
+                .iter()
+                .zip(actual_arguments)
+                .all(|(expected, actual)| {
                     bind_pipeline_type_parameters(expected, actual, bindings)
-                })
-            }
+                }),
             SparType::List(actual_inner) if name == "List" && arguments.len() == 1 => {
                 bind_pipeline_type_parameters(&arguments[0], actual_inner, bindings)
             }
             _ => false,
         },
-        SparType::Function { params, return_type } => match actual {
-            SparType::Function { params: actual_params, return_type: actual_return }
-                if params.len() == actual_params.len() =>
-            {
+        SparType::Function {
+            params,
+            return_type,
+        } => match actual {
+            SparType::Function {
+                params: actual_params,
+                return_type: actual_return,
+            } if params.len() == actual_params.len() => {
                 params.iter().zip(actual_params).all(|(expected, actual)| {
-                    bind_pipeline_type_parameters(expected, actual, bindings)
+                    expected.name == actual.name
+                        && bind_pipeline_type_parameters(&expected.ty, &actual.ty, bindings)
                 }) && bind_pipeline_type_parameters(return_type, actual_return, bindings)
             }
             _ => false,
@@ -299,10 +599,16 @@ fn substitute_pipeline_type(ty: &SparType, bindings: &HashMap<String, SparType>)
                 .map(|argument| substitute_pipeline_type(argument, bindings))
                 .collect(),
         },
-        SparType::Function { params, return_type } => SparType::Function {
+        SparType::Function {
+            params,
+            return_type,
+        } => SparType::Function {
             params: params
                 .iter()
-                .map(|param| substitute_pipeline_type(param, bindings))
+                .map(|param| spar::ast::CallableParamType {
+                    name: param.name.clone(),
+                    ty: substitute_pipeline_type(&param.ty, bindings),
+                })
                 .collect(),
             return_type: Box::new(substitute_pipeline_type(return_type, bindings)),
         },
@@ -315,10 +621,11 @@ fn pipeline_function_result(
     input: &SparType,
 ) -> Option<(Vec<(String, SparType)>, SparType)> {
     let (_, first) = entry.params.first()?;
-    let mut bindings = HashMap::new();
-    if !bind_pipeline_type_parameters(first, input, &mut bindings) {
+    if !spar::typechecker::pipe_type_accepts(first, input) {
         return None;
     }
+    let mut bindings = HashMap::new();
+    let _ = bind_pipeline_type_parameters(first, input, &mut bindings);
     let remaining = entry
         .params
         .iter()
@@ -330,19 +637,24 @@ fn pipeline_function_result(
 }
 
 fn pipeline_callable_result(ty: &SparType, input: &SparType) -> Option<(Vec<SparType>, SparType)> {
-    let SparType::Function { params, return_type } = ty else {
+    let SparType::Function {
+        params,
+        return_type,
+    } = ty
+    else {
         return None;
     };
     let first = params.first()?;
-    let mut bindings = HashMap::new();
-    if !bind_pipeline_type_parameters(first, input, &mut bindings) {
+    if !spar::typechecker::pipe_type_accepts(&first.ty, input) {
         return None;
     }
+    let mut bindings = HashMap::new();
+    let _ = bind_pipeline_type_parameters(&first.ty, input, &mut bindings);
     Some((
         params
             .iter()
             .skip(1)
-            .map(|param| substitute_pipeline_type(param, &bindings))
+            .map(|param| substitute_pipeline_type(&param.ty, &bindings))
             .collect(),
         substitute_pipeline_type(return_type, &bindings),
     ))
@@ -365,12 +677,28 @@ fn infer_pipeline_prefix_type(
     absolute_start: usize,
     symbols: &SymbolTable,
 ) -> Option<SparType> {
+    // Ask the compiler first: it owns generic substitution, unions, scope
+    // tails, and every previous stage's result type.
+    let expression = strip_pipeline_assignment_prefix(text);
+    let wrapped = format!("fn __sparPipelineInput() -> void {{ {expression}; }};");
+    if let Ok(tokens) = Lexer::new(&wrapped).tokenize() {
+        if let Ok(program) = Parser::new(tokens).parse() {
+            if let Some(TopLevelItem::Function(function)) = program.items.first() {
+                if let Some(FuncStmt::Expression(value, _)) = function.body.stmts.first() {
+                    if let Some(ty) = TypeChecker::infer_expression(value, symbols) {
+                        return Some(ty);
+                    }
+                }
+            }
+        }
+    }
+
     let pipes = top_level_structured_pipes(text);
     let mut segments = Vec::new();
     let mut start = 0usize;
     for pipe in &pipes {
         segments.push(&text[start..*pipe]);
-        start = *pipe + 2;
+        start = *pipe + pipe_operator_width(text, *pipe);
     }
     segments.push(&text[start..]);
     let mut current = atomic_pipeline_input_type(
@@ -386,7 +714,12 @@ fn infer_pipeline_prefix_type(
             .get(name)
             .or_else(|| symbols.imported_functions.get(name))
         {
-            current = pipeline_function_result(entry, &current)?.1;
+            let mut results = std::iter::once(entry)
+                .chain(symbols.overloads.get(name).into_iter().flatten())
+                .filter_map(|entry| pipeline_function_result(entry, &current));
+            let result = results.next()?;
+            if results.next().is_some() { return None; }
+            current = result.1;
             continue;
         }
         let callable = match symbols.globals.get(name) {
@@ -396,6 +729,22 @@ fn infer_pipeline_prefix_type(
         current = pipeline_callable_result(callable, &current)?.1;
     }
     Some(current)
+}
+
+fn compiler_type_of_pipeline_prefix(
+    prefix: &str,
+    absolute_start: usize,
+    map: &spar::typechecker::TypeMap,
+) -> Option<SparType> {
+    let expression = strip_pipeline_assignment_prefix(prefix);
+    let relative_start = prefix.rfind(expression)?;
+    let start = absolute_start + relative_start;
+    let end = start + expression.len();
+    map.expressions
+        .iter()
+        .rev()
+        .find(|typed| typed.start == start && typed.end == end)
+        .map(|typed| typed.ty.clone())
 }
 
 fn pipeline_completion_insert(name: &str, params: &[(String, SparType)], snippets: bool) -> String {
@@ -421,6 +770,10 @@ fn structured_pipe_contextual_diagnostic(
     state: &DocumentState,
     error: &SparError,
 ) -> Option<String> {
+    // An imported file's offsets mean nothing in the open document.
+    if diagnostics::error_span(error).file != 0 {
+        return None;
+    }
     let raw = diagnostics::error_message(error);
     let stage = raw
         .strip_prefix("structured pipe stage '")?
@@ -438,7 +791,7 @@ fn structured_pipe_contextual_diagnostic(
 
     let mut input_type = None;
     for (index, pipe) in pipes.iter().enumerate() {
-        let stage_start = pipe + 2;
+        let stage_start = pipe + pipe_operator_width(statement, *pipe);
         let stage_end = pipes.get(index + 1).copied().unwrap_or(statement.len());
         let stage_text = &statement[stage_start..stage_end];
         if pipeline_stage_name(stage_text) == Some(stage) {
@@ -452,6 +805,7 @@ fn structured_pipe_contextual_diagnostic(
         }
     }
     let input_type = input_type?;
+    if symbols.overloads.contains_key(stage) { return None; }
     let expected = if let Some(entry) = symbols
         .functions
         .get(stage)
@@ -463,7 +817,7 @@ fn structured_pipe_contextual_diagnostic(
             Some(GlobalEntry::Var {
                 ty: SparType::Function { params, .. },
                 ..
-            }) => params.first().cloned(),
+            }) => params.first().map(|param| param.ty.clone()),
             _ => None,
         }
     }?;
@@ -483,12 +837,21 @@ fn structured_pipe_completion_items(
     offset: usize,
     symbols: &SymbolTable,
     snippets: bool,
+    map: Option<&spar::typechecker::TypeMap>,
 ) -> Option<Vec<CompletionItem>> {
+    // The cursor can sit between the two bars of `||`; the prefix alone
+    // would misread its first bar as a value pipe.
+    if offset > 0
+        && source.as_bytes().get(offset - 1) == Some(&b'|')
+        && source.as_bytes().get(offset) == Some(&b'|')
+    {
+        return None;
+    }
     let statement_start = structured_pipe_statement_start(source, offset);
     let prefix = source.get(statement_start..offset.min(source.len()))?;
     let pipes = top_level_structured_pipes(prefix);
     let current_pipe = *pipes.last()?;
-    let stage_prefix = prefix[current_pipe + 2..].trim();
+    let stage_prefix = prefix[current_pipe + pipe_operator_width(prefix, current_pipe)..].trim();
     if !stage_prefix
         .chars()
         .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == ':')
@@ -496,12 +859,11 @@ fn structured_pipe_completion_items(
         return None;
     }
     let pipeline_prefix = &prefix[..current_pipe];
-    let input_type = infer_pipeline_prefix_type(
-        pipeline_prefix,
-        source,
-        statement_start,
-        symbols,
-    )?;
+    let input_type = map
+        .and_then(|map| compiler_type_of_pipeline_prefix(pipeline_prefix, statement_start, map))
+        .or_else(|| {
+            infer_pipeline_prefix_type(pipeline_prefix, source, statement_start, symbols)
+        })?;
 
     let mut items = Vec::new();
     let mut seen = HashSet::new();
@@ -510,15 +872,22 @@ fn structured_pipe_completion_items(
         .iter()
         .chain(symbols.imported_functions.iter())
     {
-        if !name.starts_with(stage_prefix) || seen.contains(name) {
+        if !name.starts_with(stage_prefix)
+            || seen.contains(name)
+            || is_internal_dependency_name(name)
+        {
             continue;
         }
-        let Some((remaining, output)) = pipeline_function_result(entry, &input_type) else {
+        let mut applicable = std::iter::once(entry)
+            .chain(symbols.overloads.get(name).into_iter().flatten())
+            .filter_map(|entry| pipeline_function_result(entry, &input_type));
+        let Some((remaining, output)) = applicable.next() else {
             continue;
         };
+        let ambiguous = applicable.next().is_some();
         seen.insert(name.clone());
-        let detail = format!(
-            "{} |> {}({}) -> {}",
+        let detail = if ambiguous { format!("{name} (multiple applicable overloads)") } else { format!(
+            "{} | {}({}) -> {}",
             format_spar_type(&input_type),
             name,
             remaining
@@ -527,24 +896,35 @@ fn structured_pipe_completion_items(
                 .collect::<Vec<_>>()
                 .join(", "),
             format_spar_type(&output)
-        );
+        ) };
         items.push(CompletionItem {
             label: name.clone(),
             kind: Some(CompletionItemKind::FUNCTION),
             detail: Some(detail),
-            insert_text: Some(pipeline_completion_insert(name, &remaining, snippets)),
-            insert_text_format: Some(if snippets {
+            insert_text: Some(if ambiguous { name.clone() } else { pipeline_completion_insert(name, &remaining, snippets) }),
+            insert_text_format: Some(if snippets && !ambiguous {
                 InsertTextFormat::SNIPPET
             } else {
                 InsertTextFormat::PLAIN_TEXT
             }),
-            sort_text: Some(format!("0_{name}")),
+            sort_text: Some(format!(
+                "{}_0_{name}",
+                u8::from(
+                    entry
+                        .params
+                        .first()
+                        .is_some_and(|(_, ty)| ty != &input_type)
+                )
+            )),
             ..Default::default()
         });
     }
 
     for (name, entry) in &symbols.globals {
-        if !name.starts_with(stage_prefix) || seen.contains(name) {
+        if !name.starts_with(stage_prefix)
+            || seen.contains(name)
+            || is_internal_dependency_name(name)
+        {
             continue;
         }
         let GlobalEntry::Var { ty, .. } = entry else {
@@ -563,7 +943,7 @@ fn structured_pipe_completion_items(
             label: name.clone(),
             kind: Some(CompletionItemKind::FUNCTION),
             detail: Some(format!(
-                "{} |> {}(...) -> {}",
+                "{} | {}(...) -> {}",
                 format_spar_type(&input_type),
                 name,
                 format_spar_type(&output)
@@ -574,11 +954,18 @@ fn structured_pipe_completion_items(
             } else {
                 InsertTextFormat::PLAIN_TEXT
             }),
-            sort_text: Some(format!("1_{name}")),
+            sort_text: Some(format!(
+                "{}_1_{name}",
+                u8::from(matches!(ty, SparType::Function { params, .. } if params.first().is_some_and(|param| param.ty != input_type)))
+            )),
             ..Default::default()
         });
     }
-    items.sort_by(|a, b| a.sort_text.cmp(&b.sort_text).then_with(|| a.label.cmp(&b.label)));
+    items.sort_by(|a, b| {
+        a.sort_text
+            .cmp(&b.sort_text)
+            .then_with(|| a.label.cmp(&b.label))
+    });
     Some(items)
 }
 
@@ -587,10 +974,11 @@ fn top_level_start(item: &TopLevelItem) -> usize {
         TopLevelItem::Import(d) => d.span.start,
         TopLevelItem::Var(d) => d.span.start,
         TopLevelItem::Dynamic(d) => d.span.start,
-        TopLevelItem::Section(d) => d.span.start,
+        TopLevelItem::Struct(d) => d.span.start,
+        TopLevelItem::Trait(d) => d.span.start,
         TopLevelItem::Impl(d) => d.span.start,
         TopLevelItem::Function(d) => d.span.start,
-        TopLevelItem::SchemaSection(d) => d.span.start,
+        TopLevelItem::Schema(d) => d.span.start,
         TopLevelItem::Type(d) => d.span.start,
         TopLevelItem::SchemaFrom(d) => d.span.start,
         TopLevelItem::Enum(d) => d.span.start,
@@ -598,6 +986,7 @@ fn top_level_start(item: &TopLevelItem) -> usize {
         TopLevelItem::Task(d) => d.span.start,
         TopLevelItem::Statement(statement) => match statement {
             FuncStmt::LocalVar(d) => d.span.start,
+            FuncStmt::TupleBinding { span, .. } => span.start,
             FuncStmt::Assignment { span, .. }
             | FuncStmt::FieldAssignment { span, .. }
             | FuncStmt::Expression(_, span)
@@ -606,6 +995,7 @@ fn top_level_start(item: &TopLevelItem) -> usize {
             | FuncStmt::Continue(span) => span.start,
             FuncStmt::If(d) => d.span.start,
             FuncStmt::For(d) => d.span.start,
+            FuncStmt::While(d) => d.span.start,
             FuncStmt::Try(d) => d.span.start,
         },
     }
@@ -621,7 +1011,11 @@ fn task_at_offset<'a>(
             return None;
         };
         let (body_start, body_end) = task_body_bounds(program, source, index, task)?;
-        (body_start <= offset && offset <= body_end).then_some((task.as_ref(), body_start, body_end))
+        (body_start <= offset && offset <= body_end).then_some((
+            task.as_ref(),
+            body_start,
+            body_end,
+        ))
     })
 }
 
@@ -716,12 +1110,15 @@ fn native_interpolation_at_offset(
                 .find_map(|command| interpolation_in_command(command, offset)),
         })
         .or_else(|| {
-            shell.statements.iter().find_map(|statement| match statement {
-                Statement::Expression(spar::ast::Expr::Shell(inner), _) => {
-                    native_interpolation_at_offset(inner, offset)
-                }
-                _ => None,
-            })
+            shell
+                .statements
+                .iter()
+                .find_map(|statement| match statement {
+                    Statement::Expression(spar::ast::Expr::Shell(inner), _) => {
+                        native_interpolation_at_offset(inner, offset)
+                    }
+                    _ => None,
+                })
         })
 }
 
@@ -756,20 +1153,48 @@ fn task_param_items(params: &[(String, String)]) -> Vec<CompletionItem> {
 fn in_open_interpolation(source: &str, offset: usize) -> bool {
     source
         .get(..offset)
-        .and_then(|before| before.rfind("${").map(|start| !before[start..].contains('}')))
+        .and_then(|before| {
+            before
+                .rfind("${")
+                .map(|start| !before[start..].contains('}'))
+        })
         .unwrap_or(false)
 }
 
 fn task_body_items(scope: &crate::task_context::TaskScope) -> Vec<CompletionItem> {
     let fields = [
-        ("description", "Human-readable task description", "description: \"$1\";"),
-        ("default", "Run when no task name is supplied", "default: ${1|true,false|};"),
-        ("quiet", "Command echoing (quiet by default; set false to show commands)", "quiet: ${1|true,false|};"),
-        ("private", "Hide the task from public listings", "private: ${1|true,false|};"),
+        (
+            "description",
+            "Human-readable task description",
+            "description: \"$1\";",
+        ),
+        (
+            "default",
+            "Run when no task name is supplied",
+            "default: ${1|true,false|};",
+        ),
+        (
+            "quiet",
+            "Command echoing (quiet by default; set false to show commands)",
+            "quiet: ${1|true,false|};",
+        ),
+        (
+            "private",
+            "Hide the task from public listings",
+            "private: ${1|true,false|};",
+        ),
         ("group", "Group shown in task listings", "group: \"$1\";"),
-        ("confirm", "Confirmation prompt before running", "confirm: \"$1\";"),
+        (
+            "confirm",
+            "Confirmation prompt before running",
+            "confirm: \"$1\";",
+        ),
         ("dependsOn", "Tasks that must run first", "dependsOn: [$1];"),
-        ("env", "Environment variables for commands", "env: {\n\t$0\n};"),
+        (
+            "env",
+            "Environment variables for commands",
+            "env: {\n\t$0\n};",
+        ),
         ("cwd", "Working directory for commands", "cwd: \"$1\";"),
     ];
     let mut items: Vec<CompletionItem> = fields
@@ -786,7 +1211,8 @@ fn task_body_items(scope: &crate::task_context::TaskScope) -> Vec<CompletionItem
         .collect();
 
     // One `run` block per OS slot, whichever shell it uses.
-    let slot_free = |os: Option<&str>| !scope.used_os_slots.iter().any(|used| used.as_deref() == os);
+    let slot_free =
+        |os: Option<&str>| !scope.used_os_slots.iter().any(|used| used.as_deref() == os);
     let mut run_snippets: Vec<(&str, &str, &str)> = Vec::new();
     if slot_free(None) {
         run_snippets.push(("run", "Spar shell commands, any OS", "run {\n\t$0\n};"));
@@ -822,14 +1248,18 @@ fn task_body_items(scope: &crate::task_context::TaskScope) -> Vec<CompletionItem
             ));
         }
     }
-    items.extend(run_snippets.into_iter().map(|(label, detail, insert_text)| CompletionItem {
-        label: label.to_string(),
-        kind: Some(CompletionItemKind::SNIPPET),
-        detail: Some(detail.to_string()),
-        insert_text: Some(insert_text.to_string()),
-        insert_text_format: Some(InsertTextFormat::SNIPPET),
-        ..Default::default()
-    }));
+    items.extend(
+        run_snippets
+            .into_iter()
+            .map(|(label, detail, insert_text)| CompletionItem {
+                label: label.to_string(),
+                kind: Some(CompletionItemKind::SNIPPET),
+                detail: Some(detail.to_string()),
+                insert_text: Some(insert_text.to_string()),
+                insert_text_format: Some(InsertTextFormat::SNIPPET),
+                ..Default::default()
+            }),
+    );
     items
 }
 
@@ -918,9 +1348,14 @@ fn task_completion_items(
         TaskContext::Body => Some(task_body_items(&scope)),
         TaskContext::FieldValue(field) => Some(task_field_value_items(field)),
         TaskContext::DependsOn => Some(task_dependency_items(symbols, &scope.name)),
-        TaskContext::RunHeader { shell_seen, os_seen } => {
-            Some(run_header_items(*shell_seen, *os_seen, &scope.used_os_slots))
-        }
+        TaskContext::RunHeader {
+            shell_seen,
+            os_seen,
+        } => Some(run_header_items(
+            *shell_seen,
+            *os_seen,
+            &scope.used_os_slots,
+        )),
         TaskContext::RunBody(shell) => {
             if in_open_interpolation(source, offset) {
                 // A native body's `${expr}` takes any Spar expression (its own
@@ -967,153 +1402,245 @@ fn member_completion_items(
     offset: usize,
     symbols: &SymbolTable,
 ) -> Option<Vec<CompletionItem>> {
-    let before_cursor = source.get(..offset)?;
-    let before_dot = before_cursor.strip_suffix('.')?;
-    let base_start = before_dot
-        .char_indices()
-        .rev()
-        .find(|(_, ch)| !ch.is_alphanumeric() && *ch != '_')
-        .map_or(0, |(index, ch)| index + ch.len_utf8());
-    let base = before_dot.get(base_start..)?;
-    if base.is_empty() {
-        return Some(Vec::new());
-    }
+    spar::intel::member::declaration_members(source, offset, symbols)
+        .map(|items| items.into_iter().map(completion_item_from_intel).collect())
+}
 
-    if let Some(group) = symbols.function_groups.get(base) {
-        return Some(function_completion_items(&group.functions, false));
+fn native_function_hover_at(
+    source: &str,
+    offset: usize,
+    word: &str,
+    symbols: &SymbolTable,
+) -> Option<String> {
+    if word.is_empty() || offset > source.len() {
+        return None;
     }
-
-    let section_path = vec![base.to_string()];
-    if let Some(section) = symbols.sections.get(&section_path) {
-        return Some(section_field_completions(symbols, &section_path, section));
+    let bytes = source.as_bytes();
+    let mut start = offset;
+    while start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
+        start -= 1;
     }
-
-    let named_kind = match symbols.globals.get(base) {
-        Some(GlobalEntry::Var {
-            ty: SparType::Named(name),
-            ..
-        }) => Some(name.as_str()),
-        _ if symbols.types.contains_key(base) || symbols.enums.contains_key(base) => Some(base),
-        _ => None,
+    if !source.get(start..)?.starts_with(word) {
+        return None;
+    }
+    let module_end = if start > 0 && bytes[start - 1] == b'.' {
+        start - 1
+    } else if start >= 2 && &bytes[start - 2..start] == b"::" {
+        start - 2
+    } else {
+        return None;
     };
-    let Some(name) = named_kind else {
-        return Some(Vec::new());
-    };
-
-    if let Some(entry) = symbols.types.get(name) {
-        return Some(
-            entry
-            .fields
-            .iter()
-            .map(|field| CompletionItem {
-                label: field.name.clone(),
-                kind: Some(CompletionItemKind::FIELD),
-                detail: Some(format_type_field_shape(&field.shape)),
-                ..Default::default()
-            })
-            .collect(),
-        );
+    let mut module_start = module_end;
+    while module_start > 0
+        && (bytes[module_start - 1].is_ascii_alphanumeric() || bytes[module_start - 1] == b'_')
+    {
+        module_start -= 1;
     }
-
-    Some(
-        symbols
-            .enums
-            .get(name)
-            .into_iter()
-            .flat_map(|entry| &entry.variants)
-            .map(|variant| CompletionItem {
-                label: variant.clone(),
-                kind: Some(CompletionItemKind::ENUM_MEMBER),
-                ..Default::default()
-            })
-            .collect(),
-    )
+    let module = source.get(module_start..module_end)?;
+    let signature = symbols
+        .natives
+        .get(&(module.to_string(), word.to_string()))?;
+    if signature.private {
+        return None;
+    }
+    let params = signature
+        .params
+        .iter()
+        .map(|(name, ty)| format!("{name}: {}", format_spar_type(ty)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!(
+        "```spar\n{module}.{word}({params}) -> {}\n```",
+        format_spar_type(&signature.ret)
+    ))
 }
 
 fn type_keyword_items() -> Vec<CompletionItem> {
-    ["int", "float", "str", "bool", "section"]
+    spar::intel::scope::TYPE_KEYWORDS
         .iter()
         .map(|kw| CompletionItem {
             label: kw.to_string(),
             kind: Some(CompletionItemKind::KEYWORD),
+            documentation: builtin_type_doc(kw).map(|doc| {
+                Documentation::MarkupContent(MarkupContent {
+                    kind: MarkupKind::Markdown,
+                    value: doc.to_string(),
+                })
+            }),
             ..Default::default()
         })
         .collect()
 }
 
+fn named_type_items(symbols: &SymbolTable) -> Vec<CompletionItem> {
+    let mut items = Vec::new();
+    for path in symbols.structs.keys().filter(|path| path.len() == 1) {
+        let name = &path[0];
+        if !is_internal_dependency_name(name) {
+            items.push(CompletionItem {
+                label: name.clone(),
+                kind: Some(CompletionItemKind::STRUCT),
+                detail: Some("struct".into()),
+                ..Default::default()
+            });
+        }
+    }
+    for (name, kind, detail) in symbols
+        .types
+        .keys()
+        .map(|name| (name, CompletionItemKind::CLASS, "type"))
+        .chain(symbols.enums.keys().map(|name| (name, CompletionItemKind::ENUM, "enum")))
+        .chain(symbols.traits.keys().map(|name| (name, CompletionItemKind::INTERFACE, "trait")))
+    {
+        if !is_internal_dependency_name(name) {
+            items.push(CompletionItem {
+                label: name.clone(),
+                kind: Some(kind),
+                detail: Some(detail.into()),
+                ..Default::default()
+            });
+        }
+    }
+    items.sort_by(|a, b| a.label.cmp(&b.label));
+    items.dedup_by(|a, b| a.label == b.label);
+    items
+}
+
+fn type_completion_items(symbols: &SymbolTable) -> Vec<CompletionItem> {
+    let mut items = named_type_items(symbols);
+    items.extend(type_keyword_items());
+    items
+}
+
+#[cfg(test)]
+mod type_completion_regression_tests {
+    use super::*;
+
+    #[test]
+    fn declaration_type_completion_includes_user_types_and_traits() {
+        let source = "trait Divider { fn divide(self) -> int; }; struct Tester { name: string; }; enum Mode { Fast, Slow };";
+        let state = SparLanguageServer::analyze(source, std::path::Path::new("/workspace"));
+        let symbols = state.effective_symbols().expect("symbols");
+        let items = type_completion_items(symbols);
+        for (label, kind) in [
+            ("Tester", CompletionItemKind::STRUCT),
+            ("Mode", CompletionItemKind::ENUM),
+            ("Divider", CompletionItemKind::INTERFACE),
+            ("string", CompletionItemKind::KEYWORD),
+        ] {
+            assert!(items.iter().any(|item| item.label == label && item.kind == Some(kind)), "missing {label}");
+        }
+        assert!(items.iter().any(|item| item.label == "Map" && item.documentation.is_some()));
+    }
+}
 
 fn constructor_completion_items(
     symbols: &SymbolTable,
     index: &WorkspaceIndex,
     uri: &Url,
+    state: &DocumentState,
     snippets: bool,
 ) -> Vec<CompletionItem> {
     let mut items = Vec::new();
     let mut seen = HashSet::new();
-    for (path, section) in &symbols.sections {
-        if path.len() != 1 || !section.canonical {
+    for path in symbols.structs.keys() {
+        if path.len() != 1 {
             continue;
         }
         let owner = &path[0];
-        if !seen.insert(owner.clone()) {
+        if is_internal_dependency_name(owner) || !seen.insert(owner.clone()) {
             continue;
         }
-        let Some(constructor) = index.visible_constructor_for_owner(uri, owner) else {
+        let Some(signature) = constructor_signature_for_visible_owner(state, index, uri, owner) else {
             continue;
         };
-        let Some(signature) = constructor.signature.as_ref() else {
-            continue;
-        };
-        let (insert_text, insert_text_format) = if snippets {
-            let required = signature
-                .params
-                .iter()
-                .filter(|param| !param.has_default)
-                .enumerate()
-                .map(|(position, param)| format!("{}: ${{{}}}", param.name, position + 1))
-                .collect::<Vec<_>>()
-                .join(", ");
-            (
-                Some(format!("{}({required})", owner)),
-                Some(InsertTextFormat::SNIPPET),
-            )
-        } else {
-            (Some(owner.clone()), Some(InsertTextFormat::PLAIN_TEXT))
-        };
-        items.push(CompletionItem {
-            label: owner.clone(),
-            kind: Some(CompletionItemKind::CONSTRUCTOR),
-            detail: Some(signature.label()),
-            insert_text,
-            insert_text_format,
-            sort_text: Some(format!("1_constructor_{owner}")),
-            ..Default::default()
-        });
+        items.push(constructor_completion_item(owner, &signature, snippets));
     }
     items
 }
 
-fn builtin_items() -> Vec<CompletionItem> {
-    [
-        ("env", "(name: str) -> str"),
-        ("int", "(value: int | float | str) -> int"),
-        ("float", "(value: int | float | str) -> float"),
-        ("str", "(value: int | float | bool | str) -> str"),
-        ("bool", "(value: str | bool) -> bool"),
-    ]
-    .iter()
-    .map(|(name, sig)| CompletionItem {
-        label: name.to_string(),
-        kind: Some(CompletionItemKind::FUNCTION),
-        detail: Some(sig.to_string()),
-        ..Default::default()
-    })
-    .collect()
+fn constructor_completion_item(
+    label: &str,
+    signature: &CallableSignature,
+    snippets: bool,
+) -> CompletionItem {
+    let (insert_text, insert_text_format) = if snippets {
+        let required = signature.params.iter()
+            .filter(|param| !param.has_default)
+            .enumerate()
+            .map(|(position, param)| format!("{}: ${{{}}}", param.name, position + 1))
+            .collect::<Vec<_>>()
+            .join(", ");
+        (Some(format!("{label}({required})")), Some(InsertTextFormat::SNIPPET))
+    } else {
+        (Some(label.to_string()), Some(InsertTextFormat::PLAIN_TEXT))
+    };
+    CompletionItem {
+            label: label.to_string(),
+            kind: Some(CompletionItemKind::CONSTRUCTOR),
+            detail: Some(signature.label()),
+            insert_text,
+            insert_text_format,
+            sort_text: Some(format!("1_constructor_{label}")),
+            ..Default::default()
+    }
 }
 
-fn function_completion_items(functions: &HashMap<String, FunctionEntry>, snippets: bool) -> Vec<CompletionItem> {
+fn builtin_items() -> Vec<CompletionItem> {
+    spar::intel::scope::BUILTIN_FUNCTIONS
+        .iter()
+        .map(|(name, sig)| CompletionItem {
+            label: name.to_string(),
+            kind: Some(CompletionItemKind::FUNCTION),
+            detail: Some(sig.to_string()),
+            ..Default::default()
+        })
+        .collect()
+}
+
+fn add_indexed_docs(items: &mut [CompletionItem], index: &WorkspaceIndex, uri: &Url) {
+    for item in items {
+        if item.documentation.is_some()
+            || item
+                .sort_text
+                .as_deref()
+                .is_some_and(|tier| tier.starts_with("0_"))
+        {
+            continue;
+        }
+        let Some(symbol) = index.symbols_for_uri(uri).iter().find(|symbol| {
+            symbol.name == item.label
+                && match item.kind {
+                    Some(CompletionItemKind::FUNCTION) => matches!(
+                        symbol.kind,
+                        IndexedSymbolKind::Function
+                            | IndexedSymbolKind::Callable
+                            | IndexedSymbolKind::FunctionGroupMember
+                    ),
+                    Some(CompletionItemKind::VARIABLE) => {
+                        symbol.kind == IndexedSymbolKind::Variable
+                    }
+                    Some(CompletionItemKind::MODULE | CompletionItemKind::STRUCT) => {
+                        symbol.kind == IndexedSymbolKind::Struct
+                    }
+                    Some(CompletionItemKind::CLASS) => symbol.kind == IndexedSymbolKind::Type,
+                    Some(CompletionItemKind::ENUM) => symbol.kind == IndexedSymbolKind::Enum,
+                    _ => false,
+                }
+        }) else {
+            continue;
+        };
+        item.documentation = symbol.documentation.clone().map(Documentation::String);
+    }
+}
+
+fn function_completion_items(
+    functions: &HashMap<String, FunctionEntry>,
+    snippets: bool,
+) -> Vec<CompletionItem> {
     functions
         .iter()
+        .filter(|(name, _)| !is_internal_dependency_name(name))
         .map(|(name, entry)| {
             let param_list = entry
                 .params
@@ -1133,7 +1660,10 @@ fn function_completion_items(functions: &HashMap<String, FunctionEntry>, snippet
                     .map(|(index, (param, _))| format!("{}: ${{{}}}", param, index + 1))
                     .collect::<Vec<_>>()
                     .join(", ");
-                (Some(format!("{}({})", name, args)), Some(InsertTextFormat::SNIPPET))
+                (
+                    Some(format!("{}({})", name, args)),
+                    Some(InsertTextFormat::SNIPPET),
+                )
             } else {
                 (Some(name.clone()), Some(InsertTextFormat::PLAIN_TEXT))
             };
@@ -1156,8 +1686,11 @@ fn function_completion_items(functions: &HashMap<String, FunctionEntry>, snippet
 /// `Devices::` and `EdgeInsect::` completions — enum variant access and
 /// function-group member access are both `::`-namespaced in Spar (see
 /// `Devices::Android`, `EdgeInsect::only()`), never `.`, so this lives
-/// alongside `section_field_completions` rather than `member_completion_items`.
-fn enum_or_group_path_completions(symbols: &SymbolTable, name: &str) -> Option<Vec<CompletionItem>> {
+/// alongside `struct_field_completions` rather than `member_completion_items`.
+fn enum_or_group_path_completions(
+    symbols: &SymbolTable,
+    name: &str,
+) -> Option<Vec<CompletionItem>> {
     if let Some(entry) = symbols.enums.get(name) {
         return Some(
             entry
@@ -1177,20 +1710,116 @@ fn enum_or_group_path_completions(symbols: &SymbolTable, name: &str) -> Option<V
     None
 }
 
-fn section_field_completions(
+/// At a named argument value, offer concrete values when its type is known.
+/// Other types keep the ordinary expression completion path.
+fn expected_argument_value_items(
+    expected: &str,
+    symbols: &SymbolTable,
+    locals: &[ScopeName],
+    snippets: bool,
+) -> Option<Vec<CompletionItem>> {
+    let mut items = if expected == "bool" {
+        value_items(&["true", "false"])
+    } else {
+        let entry = symbols.enums.get(expected)?;
+        entry
+            .variants
+            .iter()
+            .map(|variant| {
+                let fields = entry
+                    .variant_fields
+                    .get(variant)
+                    .filter(|fields| !fields.is_empty());
+                CompletionItem {
+                    label: format!("{expected}::{variant}"),
+                    kind: Some(CompletionItemKind::ENUM_MEMBER),
+                    detail: fields.map(|fields| {
+                        let fields = fields
+                            .iter()
+                            .map(|(name, ty)| format!("{name}: {}", format_spar_type(ty)))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        format!("({fields})")
+                    }),
+                    filter_text: Some(variant.clone()),
+                    insert_text: fields.map(|fields| {
+                        if snippets {
+                            let arguments = fields
+                                .iter()
+                                .enumerate()
+                                .map(|(index, (name, _))| format!("{name}: ${}", index + 1))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            format!("{expected}::{variant}({arguments})")
+                        } else {
+                            format!("{expected}::{variant}")
+                        }
+                    }),
+                    insert_text_format: if fields.is_some() && snippets {
+                        Some(InsertTextFormat::SNIPPET)
+                    } else {
+                        None
+                    },
+                    ..Default::default()
+                }
+            })
+            .collect()
+    };
+    items.extend(
+        scope_completion_items(locals)
+            .into_iter()
+            .filter(|item| item.detail.as_deref() == Some(expected))
+            .map(|mut item| {
+                item.sort_text = Some(format!("1_{}", item.label));
+                item
+            }),
+    );
+    items.extend(symbols.globals.iter().filter_map(|(name, entry)| {
+        if is_internal_dependency_name(name) {
+            return None;
+        }
+        let GlobalEntry::Var { ty, .. } = entry else {
+            return None;
+        };
+        (format_spar_type(ty) == expected).then(|| CompletionItem {
+            label: name.clone(),
+            kind: Some(CompletionItemKind::VARIABLE),
+            detail: Some(expected.to_string()),
+            sort_text: Some(format!("2_{name}")),
+            ..Default::default()
+        })
+    }));
+    for item in &mut items {
+        if item.sort_text.is_none() {
+            item.sort_text = Some(format!("0_{}", item.label));
+        }
+    }
+    let mut seen = HashSet::new();
+    items.retain(|item| seen.insert(item.label.clone()));
+    Some(items)
+}
+
+#[cfg(test)]
+mod completion_quality_tests {
+    include!("completion_quality_tests.rs");
+}
+
+fn struct_field_completions(
     symbols: &SymbolTable,
     path: &[String],
-    section: &SectionEntry,
+    struct_entry: &StructEntry,
+    include_private: bool,
 ) -> Vec<CompletionItem> {
-    section
+    struct_entry
         .fields
         .iter()
+        .filter(|(_, entry)| include_private || !entry.is_private)
         .map(|(name, entry)| {
-            if entry.ty == Some(SparType::Section) {
+            if entry.ty == Some(SparType::InlineRecord) {
                 CompletionItem {
                     label: name.clone(),
                     kind: Some(CompletionItemKind::MODULE),
-                    detail: Some("section".to_string()),
+                    detail: Some("Record".to_string()),
                     insert_text: Some(format!("{}::", name)),
                     ..Default::default()
                 }
