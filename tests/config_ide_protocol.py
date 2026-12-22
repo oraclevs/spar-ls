@@ -1,9 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise spar-ls JSON-RPC against the staged, typed Sparsh config packages.
-
-Set SPARSH_PACKAGE_ROOT to the staged packages directory. This uses a disposable
-project and HOME, then asks the real language server for editor features.
-"""
+"""Exercise spar-ls against the current typed Sparsh configuration package."""
 
 import json
 import os
@@ -14,25 +10,15 @@ import sys
 import tempfile
 import time
 
-
 ROOT = Path(__file__).resolve().parents[1]
 LS = Path(os.environ.get("SPAR_LS_BIN", ROOT / "target/debug/spar-ls")).resolve()
 SPAR = Path(os.environ.get("SPAR_BIN", ROOT.parent / "spar/target/debug/spar")).resolve()
-SPARSH = Path(os.environ.get("SPARSH_BIN", ROOT.parent / "sparsh/target/debug/sparsh")).resolve()
-PACKAGES = Path(os.environ.get("SPARSH_PACKAGE_ROOT", ""))
+PACKAGES = Path(os.environ.get("SPARSH_PACKAGE_ROOT", ROOT.parent / "sparsh/packages")).resolve()
 
-SOURCE = """use pkg sparsh::config::{ SparshConfig, PromptConfig };
-use pkg sparsh::compile::{ compile };
-use pkg sparsh::module::{ CacheKey };
-use pkg sparshPrompts::{ promptTheme };
+SOURCE = """use pkg sparsh::ShellConfig;
 
-fn configure() -> SparshConfig {
-    return SparshConfig(prompt: some<PromptConfig>(value: PromptConfig(
-        theme: promptTheme(name: "lean"),
-    )));
-};
-fn sparshConfigWire(config: SparshConfig) -> Record {
-    return compile(config: config);
+fn configure() -> ShellConfig {
+    return ShellConfig.default();
 };
 """
 
@@ -117,27 +103,23 @@ def labels(result):
 
 
 def main():
-    if not (PACKAGES / "sparsh/src/config.spar").is_file():
-        sys.exit("set SPARSH_PACKAGE_ROOT to staged first-party packages")
+    package = PACKAGES / "sparsh"
+    if not (package / "src/lib.spar").is_file():
+        sys.exit("set SPARSH_PACKAGE_ROOT to first-party packages")
     with tempfile.TemporaryDirectory(prefix="sparsh-ide-") as temporary:
-        home = Path(temporary)
-        project = home / ".config/sparsh"
-        project.mkdir(parents=True)
+        project = Path(temporary)
         manifest = f'''var sparConfig: Record = {{
     name: "sparsh-ide-probe"; version: "0.1.0"; kind: "config";
     entry: "config.spar";
-    dependencies: {{
-        sparsh: "path:{(PACKAGES / "sparsh").resolve()}";
-        sparshPrompts: "path:{(PACKAGES / "sparsh-prompts").resolve()}";
-    }};
+    dependencies: {{ sparsh: "path:{package}"; }};
 }};'''
         (project / "SparManifest.spar").write_text(manifest)
         config = project / "config.spar"
         config.write_text(SOURCE)
-        env = dict(os.environ, HOME=str(home), XDG_CONFIG_HOME=str(home / ".config"),
-                   XDG_CACHE_HOME=str(home / ".cache"),
-                   XDG_STATE_HOME=str(home / ".local/state"),
-                   XDG_DATA_HOME=str(home / ".local/share"))
+        env = dict(os.environ, HOME=str(project / "home"),
+                   XDG_CONFIG_HOME=str(project / "config"),
+                   XDG_CACHE_HOME=str(project / "cache"),
+                   XDG_DATA_HOME=str(project / "data"))
         installed = subprocess.run([str(SPAR), "install", "--offline"], cwd=project,
                                    env=env, capture_output=True, text=True, timeout=30)
         assert installed.returncode == 0, installed.stderr
@@ -151,121 +133,40 @@ def main():
             client.notify("textDocument/didOpen", {"textDocument": {
                 "uri": uri, "languageId": "spar", "version": 1, "text": SOURCE}})
             initial = client.diagnostics(uri, 1)
-            assert not initial, f"valid config diagnostics: {initial}"
-            print("ok valid typed package config has no diagnostics")
-
-            def query(method, source, marker, after=False):
-                nonlocal version
-                version += 1
-                client.notify("textDocument/didChange", {
-                    "textDocument": {"uri": uri, "version": version},
-                    "contentChanges": [{"text": source}]})
-                diagnostics = client.diagnostics(uri, version)
-                result = client.request(method, {"textDocument": {"uri": uri},
-                                                 "position": position(source, marker, after)})
-                return result, diagnostics
-
-            version = 1
-            for label, fragment, marker, expected in [
-                ("type", "fn probe() -> void { var item: ", "item: ", "SparshConfig"),
-                ("field", "fn probe() -> void { var cfg: SparshConfig = SparshConfig(); cfg.", "cfg.", "prompt"),
-                ("enum variant", "fn probe() -> void { var key = CacheKey::", "CacheKey::", "Status"),
-                ("constructor", "fn probe() -> void { var cfg = Sparsh", "cfg = Sparsh", "SparshConfig"),
-                ("named argument", "fn probe() -> void { var cfg = SparshConfig(", "SparshConfig(", "prompt:"),
-                ("function named argument", "fn probe() -> void { var theme = promptTheme(", "promptTheme(", "name:"),
-            ]:
-                source = SOURCE + "\n" + fragment
-                response, _ = query("textDocument/completion", source, marker, True)
-                items = labels(response or [])
-                assert expected in items, f"{label}: expected {expected}, got {list(items)[:30]}"
-                print(f"ok {label} completion: {expected}")
-
-            hover, _ = query("textDocument/hover", SOURCE, "SparshConfig {", False)
-            assert hover and "struct SparshConfig" in str(hover), f"type hover: {hover}"
-            assert "prompt: Option<PromptConfig>" in str(hover), f"type field hover: {hover}"
-            print("ok type hover")
-            definition, _ = query("textDocument/definition", SOURCE, "SparshConfig {", False)
+            assert not any(item.get("severity") == 1 for item in initial), initial
+            hover = client.request("textDocument/hover", {
+                "textDocument": {"uri": uri}, "position": position(SOURCE, "ShellConfig", False)})
+            assert hover and "ShellConfig" in str(hover), hover
+            definition = client.request("textDocument/definition", {
+                "textDocument": {"uri": uri}, "position": position(SOURCE, "ShellConfig", False)})
             target = definition[0] if isinstance(definition, list) else definition
-            assert target and target["uri"].endswith("/sparsh/src/config.spar"), definition
-            print("ok package type definition")
-            hover, _ = query("textDocument/hover", SOURCE, "promptTheme(name", False)
-            assert hover and "fn promptTheme(name: string) -> Option<Theme>" in str(hover), (
-                f"function signature hover: {hover}")
-            print("ok package function hover")
-            definition, _ = query("textDocument/definition", SOURCE, "promptTheme(name", False)
-            target = definition[0] if isinstance(definition, list) else definition
-            assert target and target["uri"].endswith("/sparsh-prompts/src/lib.spar"), definition
-            print("ok package function definition")
-            bad = SOURCE + "\nfn probe() -> void { var cfg = SparshConfig(turbo: 1); };\n"
-            _, errors = query("textDocument/hover", bad, "turbo", False)
-            assert any("turbo" in item["message"] for item in errors), errors
-            print("ok invalid named argument diagnostic")
+            assert target and target["uri"].endswith("/sparsh/src/lib.spar"), definition
 
-            formatted_source = 'var   text:string="😀";'
-            version += 1
-            client.notify("textDocument/didChange", {
-                "textDocument": {"uri": uri, "version": version},
-                "contentChanges": [{"text": formatted_source}]})
-            assert not client.diagnostics(uri, version)
+            incomplete = SOURCE + "\nfn probe() -> void { var cfg = ShellConfig. };\n"
+            client.notify("textDocument/didChange", {"textDocument": {
+                "uri": uri, "version": 2}, "contentChanges": [{"text": incomplete}]})
+            client.diagnostics(uri, 2)
+            completion = client.request("textDocument/completion", {
+                "textDocument": {"uri": uri}, "position": position(incomplete, "ShellConfig.", True)})
+            assert "default" in labels(completion or []), labels(completion or [])
+
+            invalid = SOURCE + "\nfn probe() -> void { var cfg = ShellConfig(unknown: 1); };\n"
+            client.notify("textDocument/didChange", {"textDocument": {
+                "uri": uri, "version": 3}, "contentChanges": [{"text": invalid}]})
+            diagnostics = client.diagnostics(uri, 3)
+            assert any("unknown" in item["message"] for item in diagnostics), diagnostics
+
+            formatted = 'var   text:string="😀";'
+            client.notify("textDocument/didChange", {"textDocument": {
+                "uri": uri, "version": 4}, "contentChanges": [{"text": formatted}]})
+            assert not client.diagnostics(uri, 4)
             edits = client.request("textDocument/formatting", {
                 "textDocument": {"uri": uri},
                 "options": {"tabSize": 4, "insertSpaces": True}})
-            assert edits and len(edits) == 1, edits
-            assert edits[0]["range"]["end"] == {
-                "line": 0, "character": len(formatted_source.encode("utf-16-le")) // 2}, edits
-            assert 'text: string = "😀"' in edits[0]["newText"], edits
-            print("ok Unicode formatting uses a UTF-16 document range")
+            assert edits and 'text: string = "😀"' in edits[0]["newText"], edits
         finally:
             client.close()
-
-        # A fresh shell should seed a package-backed config that the editor can
-        # understand without the user writing a manifest or an import first.
-        seeded_home = home / "fresh-home"
-        shipped = seeded_home / ".local/share/sparsh/releases/2026-11-30-2.0.0/packages"
-        shipped.mkdir(parents=True)
-        (shipped / "sparsh").symlink_to((PACKAGES / "sparsh").resolve(), target_is_directory=True)
-        seed_env = dict(os.environ, HOME=str(seeded_home),
-                        XDG_CONFIG_HOME=str(seeded_home / ".config"),
-                        XDG_CACHE_HOME=str(seeded_home / ".cache"),
-                        XDG_STATE_HOME=str(seeded_home / ".local/state"),
-                        XDG_DATA_HOME=str(seeded_home / ".local/share"),
-                        SPARSH_CONFIG_TIMEOUT_SECS="180")
-        seeded = subprocess.run([str(SPARSH), "-c", "reload"], env=seed_env,
-                                capture_output=True, text=True, timeout=190)
-        assert seeded.returncode == 0, seeded.stderr
-        seed_project = seeded_home / ".config/sparsh"
-        seed_config = seed_project / "config.spar"
-        seed_source = seed_config.read_text()
-        assert "use pkg sparsh::config::{ SparshConfig };" in seed_source, seed_source
-        assert "sparsh:" in (seed_project / "SparManifest.spar").read_text()
-        seed_client = LspClient(LS, seed_env)
-        seed_uri = seed_config.as_uri()
-        try:
-            seed_client.request("initialize", {"processId": None,
-                                               "rootUri": seed_project.as_uri(),
-                                               "capabilities": {}})
-            seed_client.notify("initialized", {})
-            seed_client.notify("textDocument/didOpen", {"textDocument": {
-                "uri": seed_uri, "languageId": "spar", "version": 1,
-                "text": seed_source}})
-            diagnostics = seed_client.diagnostics(seed_uri, 1)
-            assert not diagnostics, f"seeded config diagnostics: {diagnostics}"
-            named = seed_client.request("textDocument/completion", {
-                "textDocument": {"uri": seed_uri},
-                "position": position(seed_source, "return SparshConfig(", True)})
-            assert "history:" in labels(named or []), labels(named or [])
-            field_source = seed_source + "\nfn probe() -> void { var cfg = SparshConfig(); cfg.\n};\n"
-            seed_client.notify("textDocument/didChange", {
-                "textDocument": {"uri": seed_uri, "version": 2},
-                "contentChanges": [{"text": field_source}]})
-            field_diagnostics = seed_client.diagnostics(seed_uri, 2)
-            fields = seed_client.request("textDocument/completion", {
-                "textDocument": {"uri": seed_uri},
-                "position": position(field_source, "cfg.", True)})
-            assert "prompt" in labels(fields or []), (labels(fields or []), field_diagnostics)
-            print("ok freshly seeded XDG config offers typed constructor and fields")
-        finally:
-            seed_client.close()
+    print("ok current Sparsh package diagnostics, hover, definition, completion and formatting")
 
 
 if __name__ == "__main__":

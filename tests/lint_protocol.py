@@ -112,7 +112,7 @@ def main():
             client.diagnostics(manifest.as_uri(), 2)
             completion = client.request("textDocument/completion", {
                 "textDocument": {"uri": manifest.as_uri()},
-                "position": position(MANIFEST_COMPLETION, "            ", True)})
+                "position": position(MANIFEST_COMPLETION, "warnings: {", True)})
             assert {"unusedVariable", "unusedMut"} <= labels(completion or []), completion
             client.notify("textDocument/didChange", {"textDocument": {
                 "uri": manifest.as_uri(), "version": 3},

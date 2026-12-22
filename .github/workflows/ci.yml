@@ -10,7 +10,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          path: spar-wasm
+          path: spar-ls
       - uses: actions/checkout@v4
         with:
           repository: oraclevs/spar
@@ -36,13 +36,30 @@ jobs:
           repository: oraclevs/spar-libraries
           ref: beta-2026-12
           path: spar-libraries
+      - uses: actions/checkout@v4
+        with:
+          repository: oraclevs/sparsh
+          ref: beta-2026-12
+          path: sparsh
       - run: cp -R spar-libraries/sdk/spar-native-sys spar-native-sys
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - run: cargo fmt --all -- --check
-        working-directory: spar-wasm
+        working-directory: spar-ls
       - run: cargo clippy --locked --all-targets -- -D warnings
-        working-directory: spar-wasm
+        working-directory: spar-ls
       - run: cargo test --locked
-        working-directory: spar-wasm
+        working-directory: spar-ls
+      - run: cargo build --locked
+        working-directory: spar
+      - run: cargo build --locked
+        working-directory: sparsh
+      - run: |
+          for test in tests/*_protocol.py; do python3 "$test"; done
+        working-directory: spar-ls
+        env:
+          SPAR_LS_BIN: ${{ github.workspace }}/spar-ls/target/debug/spar-ls
+          SPAR_BIN: ${{ github.workspace }}/spar/target/debug/spar
+          SPARSH_BIN: ${{ github.workspace }}/sparsh/target/debug/sparsh
+          SPARSH_PACKAGE_ROOT: ${{ github.workspace }}/sparsh/packages
