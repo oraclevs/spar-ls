@@ -53,13 +53,10 @@ jobs:
         working-directory: spar-ls
       - run: cargo build --locked
         working-directory: spar
-      - run: cargo build --locked
-        working-directory: sparsh
       - run: |
           for test in tests/*_protocol.py; do python3 "$test"; done
         working-directory: spar-ls
         env:
           SPAR_LS_BIN: ${{ github.workspace }}/spar-ls/target/debug/spar-ls
           SPAR_BIN: ${{ github.workspace }}/spar/target/debug/spar
-          SPARSH_BIN: ${{ github.workspace }}/sparsh/target/debug/sparsh
           SPARSH_PACKAGE_ROOT: ${{ github.workspace }}/sparsh/packages
